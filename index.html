@@ -1,994 +1,378 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Autonomous Robot - Object Detection</title>
-
+<title>AI Robot</title>
 <style>
-* {
-    box-sizing: border-box;
-}
-
-body {
-    margin: 0;
-    padding: 16px;
-    background: #101820;
-    color: white;
-    font-family: Arial, sans-serif;
-    text-align: center;
-}
-
-h1 {
-    font-size: 24px;
-}
-
-.subtitle, .note {
-    color: #c6d1dc;
-    line-height: 1.5;
-}
-
-.viewer {
-    position: relative;
-    width: 100%;
-    max-width: 640px;
-    margin: 18px auto;
-    aspect-ratio: 3 / 4;
-    background: black;
-    border: 2px solid #3c5368;
-    border-radius: 12px;
-    overflow: hidden;
-}
-
-video, canvas {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-}
-
-canvas {
-    pointer-events: none;
-}
-
-#status, #modelStatus, #debug, #bleStatus {
-    max-width: 640px;
-    margin: 12px auto;
-    padding: 12px;
-    background: #243447;
-    border-radius: 8px;
-    line-height: 1.5;
-    overflow-wrap: anywhere;
-    white-space: pre-wrap;
-    text-align: left;
-}
-
-button {
-    padding: 12px 20px;
-    margin: 6px;
-    border: none;
-    border-radius: 8px;
-    font-size: 16px;
-    font-weight: bold;
-    cursor: pointer;
-}
-
-#startButton {
-    background: #20c878;
-    color: #061c12;
-}
-
-#stopButton {
-    background: #e35d6a;
-    color: white;
-}
-
-#connectBleButton {
-    background: #3987e8;
-    color: white;
-}
-
-#disconnectBleButton {
-    background: #526477;
-    color: white;
-}
-
-button:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-}
-
-details {
-    max-width: 640px;
-    margin: 16px auto;
-    padding: 12px;
-    background: #1b2836;
-    border-radius: 8px;
-    text-align: left;
-}
-
-summary {
-    cursor: pointer;
-    font-weight: bold;
-}
-
-.legend {
-    max-width: 640px;
-    margin: auto;
-    line-height: 2;
-    text-align: left;
-}
-
-.note {
-    max-width: 640px;
-    margin: 16px auto;
-    font-size: 13px;
-}
+  body { font-family:sans-serif; background:#111; color:#eee; margin:0; padding:12px; text-align:center; touch-action:manipulation; }
+  canvas { width:100%; max-width:420px; border-radius:8px; }
+  button { font-size:17px; padding:13px 16px; margin:4px; border:0; border-radius:8px; background:#2d6cdf; color:#fff; user-select:none; }
+  button:disabled { opacity:.4; }
+  #stop { background:#c62828; }
+  .zones { display:flex; max-width:420px; margin:8px auto; gap:4px; }
+  .zones div { flex:1; padding:10px 0; background:#444; border-radius:6px; }
+  label { display:block; margin:8px 0; }
+  input[type=range] { width:80%; max-width:320px; }
+  #action { font-size:28px; margin:6px; }
+  .pad button { touch-action:none; }
 </style>
 </head>
-
 <body>
+<video id="video" autoplay playsinline muted style="position:absolute;width:1px;height:1px;opacity:0"></video>
+<canvas id="view" width="160" height="120"></canvas>
+<div class="zones"><div id="zl">L</div><div id="zc">C</div><div id="zr">R</div></div>
+<div id="action">STOP</div>
+<div id="objects">Objects: -</div>
+<div id="status">Starting camera...</div>
 
-<h1>Autonomous Robot Detection</h1>
+<button id="connect">Connect robot</button>
+<button id="learn">Learn floor</button>
+<button id="start" disabled>Start auto</button>
+<button id="stop">STOP</button>
 
-<p class="subtitle">
-AI Object Detection for Autonomous Vehicles
-</p>
+<hr>
+<label>Destination (latitude, longitude): <input id="dest" placeholder="17.385000, 78.486700"></label>
+<button id="save">Save point here</button>
+<button id="go">Go to point</button>
+<div id="nav">GPS: waiting</div>
+<label>Arrival distance (m): <span id="rv"></span><br><input type="range" id="radius" min="2" max="10" step="1" value="4"></label>
+<label>Compass correction (°): <span id="ov"></span><br><input type="range" id="offset" min="-180" max="180" step="5" value="0"></label>
 
-<div class="viewer">
-    <video id="video" autoplay muted playsinline></video>
-    <canvas id="canvas"></canvas>
+<p>Motor test (press and hold)</p>
+<div class="pad">
+  <button data-cmd="FORWARD">Forward</button><br>
+  <button data-cmd="LEFT">Left</button>
+  <button data-cmd="REVERSE">Reverse</button>
+  <button data-cmd="RIGHT">Right</button>
 </div>
 
-<div id="status">Press Start Detection.</div>
+<label><input type="checkbox" id="names"> Name objects with Cosmos (needs your computer)</label>
+<label>Computer address: <input id="url" placeholder="https://xxxx.trycloudflare.com"></label>
+<label>Secret key: <input id="key" type="password"></label>
+<div id="ai">Cosmos off</div>
+<label><input type="checkbox" id="dry"> Test mode (do not move)</label>
+<label>Clear road needed (%): <span id="nv"></span><br><input type="range" id="need" min="20" max="90" step="5" value="50"></label>
+<label>Floor colour tolerance: <span id="tv"></span><br><input type="range" id="tol" min="1.5" max="6" step="0.25" value="3"></label>
 
-<div id="modelStatus">
-Python Flask backend: NOT CONNECTED
-</div>
+<script type="module">
+const SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const CHAR    = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+const W = 160, H = 120;
 
-<button id="startButton">Start Detection</button>
-<button id="stopButton" disabled>Stop Camera</button>
+const $ = id => document.getElementById(id);
+const video = $("video");
+const ctx = $("view").getContext("2d", { willReadFrequently: true });
 
-<div>
-    <button id="connectBleButton">Connect Robot BLE</button>
-    <button id="disconnectBleButton" disabled>
-        Disconnect Robot
-    </button>
-</div>
+let characteristic = null, floor = null, pixels = null;
+let running = false, held = null;
+let state = { turning: null, reverseUntil: 0 };
 
-<div id="bleStatus">
-Robot BLE: Not connected.
-</div>
+for (const [s, o] of [["need","nv"],["tol","tv"],["radius","rv"],["offset","ov"]]) {
+  const show = () => $(o).textContent = $(s).value;
+  $(s).oninput = show; show();
+}
+const status = text => $("status").textContent = text;
+const ready = () => $("start").disabled = !(floor && (characteristic || $("dry").checked));
 
-<div class="legend">
-    <div>🔵 Blue: AI object detection from Python backend</div>
-</div>
-
-<details>
-    <summary>Detection Diagnostics</summary>
-    <pre id="debug">Waiting to connect to Python backend.</pre>
-</details>
-
-<p class="note">
-Camera frames are sent to the Python Flask backend for ONNX inference.
-This application is for testing, not autonomous driving safety.
-</p>
-
-<script>
-
-// ==========================================
-// 1. HTML ELEMENTS
-// ==========================================
-
-const video = document.getElementById("video");
-const canvas = document.getElementById("canvas");
-const ctx = canvas.getContext("2d");
-
-const statusBox = document.getElementById("status");
-const modelStatus = document.getElementById("modelStatus");
-const debugBox = document.getElementById("debug");
-
-const startButton = document.getElementById("startButton");
-const stopButton = document.getElementById("stopButton");
-
-const connectBleButton =
-    document.getElementById("connectBleButton");
-
-const disconnectBleButton =
-    document.getElementById("disconnectBleButton");
-
-const bleStatus =
-    document.getElementById("bleStatus");
-
-
-// ==========================================
-// 2. BLE SETTINGS
-// ==========================================
-
-const BLE_DEVICE_NAME = "Robot_Receiver";
-
-const BLE_SERVICE_UUID =
-    "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
-
-const BLE_WRITE_UUID =
-    "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
-
-let bleDevice = null;
-let bleServer = null;
-let bleWriteCharacteristic = null;
-
-let lastRobotMessage = "";
-let lastRobotMessageTime = 0;
-let bleWriteInProgress = false;
-
-
-// ==========================================
-// 3. BACKEND SETTINGS
-// ==========================================
-
-// Flask serves this HTML and the API from the same origin.
-const BACKEND_URL = window.location.origin;
-
-let backendReady = false;
-
-
-// ==========================================
-// 4. CAMERA VARIABLES
-// ==========================================
-
-let stream = null;
-let running = false;
-let detecting = false;
-let timer = null;
-let requestId = 0;
-
-
-// ==========================================
-// 5. STATUS FUNCTIONS
-// ==========================================
-
-function setStatus(message) {
-    statusBox.textContent = message;
+// ---------- BLE ----------
+let queue = Promise.resolve(), pending = 0, lastCmd = "", lastAt = 0;
+function send(cmd) {
+  if (!characteristic) return;
+  pending++; lastCmd = cmd; lastAt = performance.now();
+  const data = new TextEncoder().encode(cmd);
+  queue = queue.then(() => characteristic?.writeValueWithResponse(data))
+               .catch(e => status("Send failed: " + e.message))
+               .finally(() => pending--);
+}
+// Send at once when the command changes, otherwise repeat every 100 ms
+function keep(cmd) {
+  if (pending === 0 && (cmd !== lastCmd || performance.now() - lastAt >= 100)) send(cmd);
 }
 
-function setDebug(message) {
-    debugBox.textContent = message;
-}
-
-function setBleStatus(message) {
-    bleStatus.textContent = "Robot BLE: " + message;
-}
-
-function updateModelStatus() {
-    modelStatus.textContent = backendReady
-        ? "Python Flask backend: CONNECTED"
-        : "Python Flask backend: NOT CONNECTED";
-}
-
-function updateBleButtons() {
-
-    const connected = Boolean(
-        bleDevice &&
-        bleDevice.gatt &&
-        bleDevice.gatt.connected &&
-        bleWriteCharacteristic
-    );
-
-    connectBleButton.disabled = connected;
-    disconnectBleButton.disabled = !connected;
-}
-
-
-// ==========================================
-// 6. BLE DISCONNECTED
-// ==========================================
-
-function handleBleDisconnected() {
-
-    bleServer = null;
-    bleWriteCharacteristic = null;
-    lastRobotMessage = "";
-
-    setBleStatus("Disconnected. Connect again before controlling the robot.");
-
-    updateBleButtons();
-}
-
-
-// ==========================================
-// 7. CONNECT ROBOT BLE
-// ==========================================
-
-async function connectRobotBle() {
-
-    if (!navigator.bluetooth) {
-
-        setBleStatus(
-            "Web Bluetooth unavailable. Use Chrome over HTTPS or localhost."
-        );
-
-        return;
-    }
-
-    connectBleButton.disabled = true;
-
-    try {
-
-        setBleStatus("Choose Robot_Receiver from Bluetooth list...");
-
-        bleDevice = await navigator.bluetooth.requestDevice({
-
-            filters: [
-                { name: BLE_DEVICE_NAME }
-            ],
-
-            optionalServices: [
-                BLE_SERVICE_UUID
-            ]
-
-        });
-
-        bleDevice.addEventListener(
-            "gattserverdisconnected",
-            handleBleDisconnected
-        );
-
-        setBleStatus("Connecting to robot...");
-
-        bleServer = await bleDevice.gatt.connect();
-
-        const service =
-            await bleServer.getPrimaryService(BLE_SERVICE_UUID);
-
-        bleWriteCharacteristic =
-            await service.getCharacteristic(BLE_WRITE_UUID);
-
-        lastRobotMessage = "";
-        lastRobotMessageTime = 0;
-
-        setBleStatus("Connected to Robot_Receiver. Robot is stopped.");
-
-        updateBleButtons();
-
-        await sendRobotMessage("STOP", true);
-
-    }
-
-    catch (error) {
-
-        setBleStatus(
-            "Connection failed: " + error.message
-        );
-
-        bleWriteCharacteristic = null;
-
-        updateBleButtons();
-    }
-
-    finally {
-        updateBleButtons();
-    }
-}
-
-
-// ==========================================
-// 8. DISCONNECT ROBOT
-// ==========================================
-
-async function disconnectRobotBle() {
-
-    await sendRobotMessage("STOP", true);
-
-    if (bleDevice?.gatt?.connected) {
-
-        bleDevice.gatt.disconnect();
-
-    } else {
-
-        handleBleDisconnected();
-    }
-}
-
-
-// ==========================================
-// 9. SEND BLE MESSAGE
-// ==========================================
-
-async function sendRobotMessage(message, force = false) {
-
-    if (
-        !bleWriteCharacteristic ||
-        !bleDevice?.gatt?.connected
-    ) {
-        return false;
-    }
-
-    const now = Date.now();
-
-    const isNewState =
-        message !== lastRobotMessage;
-
-    const heartbeatDue =
-        now - lastRobotMessageTime >= 1000;
-
-    if (!force && !isNewState && !heartbeatDue) {
-        return true;
-    }
-
-    if (bleWriteInProgress) {
-        return false;
-    }
-
-    bleWriteInProgress = true;
-
-    try {
-
-        const bytes = new TextEncoder().encode(message);
-
-        if (
-            bleWriteCharacteristic.properties.writeWithoutResponse &&
-            bleWriteCharacteristic.writeValueWithoutResponse
-        ) {
-
-            await bleWriteCharacteristic.writeValueWithoutResponse(bytes);
-
-        } else {
-
-            await bleWriteCharacteristic.writeValue(bytes);
-        }
-
-        lastRobotMessage = message;
-        lastRobotMessageTime = Date.now();
-
-        setBleStatus("Connected | Last command: " + message);
-
-        return true;
-
-    }
-
-    catch (error) {
-
-        setBleStatus("BLE write failed: " + error.message);
-
-        return false;
-    }
-
-    finally {
-        bleWriteInProgress = false;
-    }
-}
-
-
-// ==========================================
-// 10. SEND DETECTION TO ESP32
-// ==========================================
-
-function sendDetectionToRobot(allBoxes) {
-
-    if (!bleWriteCharacteristic) return;
-
-    if (allBoxes.length === 0) {
-
-        sendRobotMessage("CLEAR");
-
-        return;
-    }
-
-    const bestBox = allBoxes.reduce((best, box) => {
-
-        return Number(box.conf) > Number(best.conf)
-            ? box
-            : best;
-
+$("connect").onclick = async () => {
+  try {
+    const device = await navigator.bluetooth.requestDevice({ filters: [{ name: "AI_ROBOT" }], optionalServices: [SERVICE] });
+    device.addEventListener("gattserverdisconnected", () => {
+      characteristic = null; halt(); ready(); status("Robot disconnected");
     });
+    const server = await device.gatt.connect();
+    characteristic = await (await server.getPrimaryService(SERVICE)).getCharacteristic(CHAR);
+    status("Robot connected"); ready();
+  } catch (e) { status("Bluetooth: " + e.message); }
+};
 
-    const objectName =
-        String(bestBox.name || "object")
-        .replace(/[^a-zA-Z0-9_-]/g, "_");
-
-    const confidence =
-        Number(bestBox.conf);
-
-    const confidenceText =
-        Number.isFinite(confidence)
-            ? confidence.toFixed(2)
-            : "0.00";
-
-    const message =
-        "DETECT:" + objectName + ":" + confidenceText;
-
-    sendRobotMessage(message);
+// ---------- FLOOR COLOUR ----------
+// Brightness + two colour values for the pixel at index i
+function ycc(p, i) {
+  const r = p[i], g = p[i + 1], b = p[i + 2];
+  return [0.299*r + 0.587*g + 0.114*b, -0.169*r - 0.331*g + 0.5*b, 0.5*r - 0.419*g - 0.081*b];
 }
 
-
-// ==========================================
-// 11. BACKEND CONNECTION
-// ==========================================
-
-async function loadModels() {
-
-    setStatus("Connecting to Python AI backend...");
-
-    try {
-
-        const response = await fetch(BACKEND_URL + "/health");
-
-        if (!response.ok) {
-            throw new Error("Backend health check failed: HTTP " + response.status);
-        }
-
-        const data = await response.json();
-
-        if (data.status !== "connected") {
-            throw new Error("Backend did not confirm connection.");
-        }
-
-        backendReady = true;
-
-        updateModelStatus();
-
-        setDebug(
-            "Python backend connected successfully.\n" +
-            JSON.stringify(data, null, 2)
-        );
-
-        setStatus("AI backend ready.");
-
+// Learn from the bottom middle of the picture (must be clear floor)
+function learnFloor(p) {
+  const sum = [0,0,0], sq = [0,0,0]; let n = 0;
+  for (let y = H*0.75|0; y < H; y++)
+    for (let x = W*0.25|0; x < W*0.75; x++) {
+      ycc(p, (y*W + x)*4).forEach((v, k) => { sum[k] += v; sq[k] += v*v; });
+      n++;
     }
-
-    catch (error) {
-
-        backendReady = false;
-
-        updateModelStatus();
-
-        throw new Error(
-            "Cannot connect to Flask backend: " + error.message
-        );
-    }
+  const mean = sum.map(v => v/n);
+  // minimum spread so a very plain floor is not judged too strictly
+  const dev = sq.map((v, k) => Math.max(Math.sqrt(Math.max(0, v/n - mean[k]**2)), [14,5,5][k]));
+  return { mean, dev };
 }
 
-
-// ==========================================
-// 12. RESIZE CANVAS
-// ==========================================
-
-function resizeCanvas() {
-
-    if (!video.videoWidth || !video.videoHeight) {
-        return;
-    }
-
-    if (
-        canvas.width !== video.videoWidth ||
-        canvas.height !== video.videoHeight
-    ) {
-
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-    }
+function isFloor(p, i, f, tol) {
+  const r = p[i], g = p[i + 1], b = p[i + 2];
+  const y = 0.299*r + 0.587*g + 0.114*b;
+  const cb = -0.169*r - 0.331*g + 0.5*b;
+  const cr = 0.5*r - 0.419*g - 0.081*b;
+  return Math.abs(y - f.mean[0])  < f.dev[0]*tol*1.5 &&   // allow for shadows
+         Math.abs(cb - f.mean[1]) < f.dev[1]*tol &&
+         Math.abs(cr - f.mean[2]) < f.dev[2]*tol;
 }
 
-
-// ==========================================
-// 13. DRAW DETECTION BOX
-// ==========================================
-
-function drawBox(box) {
-
-    const x1 = Number(box.x1);
-    const y1 = Number(box.y1);
-    const x2 = Number(box.x2);
-    const y2 = Number(box.y2);
-
-    if (![x1, y1, x2, y2].every(Number.isFinite)) {
-        return;
+// Walk up each column until 3 non-floor pixels in a row
+function roadClear(p, f, tol) {
+  const bottom = H - 2, top = H*0.45|0;
+  const columns = [];
+  const zones = [0,1,2].map(z => {
+    const values = [];
+    for (let i = 0; i < 12; i++) {
+      const x = ((z + (i + 0.5)/12) * W/3) | 0;
+      let y = bottom, miss = 0;
+      while (y > top && miss < 3) miss = isFloor(p, (y--*W + x)*4, f, tol) ? 0 : miss + 1;
+      const clear = Math.max(0, Math.min(1, (bottom - y - (miss === 3 ? 3 : 0)) / (bottom - top)));
+      values.push(clear); columns.push({ x, clear });
     }
-
-    const left = Math.max(0, Math.min(canvas.width, x1));
-    const top = Math.max(0, Math.min(canvas.height, y1));
-    const right = Math.max(0, Math.min(canvas.width, x2));
-    const bottom = Math.max(0, Math.min(canvas.height, y2));
-
-    if (right <= left || bottom <= top) {
-        return;
-    }
-
-    const name = String(box.name || "Object");
-
-    const confidence = Number(box.conf);
-
-    const score = Number.isFinite(confidence)
-        ? " " + Math.round(confidence * 100) + "%"
-        : "";
-
-    const label = "AI: " + name + score;
-
-    ctx.strokeStyle = "#36a3ff";
-    ctx.lineWidth = 3;
-
-    ctx.strokeRect(
-        left,
-        top,
-        right - left,
-        bottom - top
-    );
-
-    ctx.font = "bold 14px Arial";
-
-    const labelWidth = Math.min(
-        ctx.measureText(label).width + 10,
-        canvas.width - left
-    );
-
-    const labelY = Math.max(0, top - 23);
-
-    ctx.fillStyle = "#36a3ff";
-
-    ctx.fillRect(
-        left,
-        labelY,
-        labelWidth,
-        23
-    );
-
-    ctx.fillStyle = "#ffffff";
-
-    ctx.fillText(
-        label,
-        left + 5,
-        labelY + 16
-    );
+    values.sort((a, b) => a - b);
+    return Math.round(values[2]*100);          // cautious: 3rd worst of 12 columns
+  });
+  return { zones, columns };
 }
 
-
-// ==========================================
-// 14. SEND CAMERA FRAME TO FLASK
-// ==========================================
-
-async function detectLoop() {
-
-    if (!running || detecting) return;
-
-    detecting = true;
-
-    let delay = 150;
-
-    try {
-
-        if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
-
-            delay = 250;
-
-            return;
-        }
-
-        resizeCanvas();
-
-        const captureCanvas = document.createElement("canvas");
-
-        captureCanvas.width = video.videoWidth;
-        captureCanvas.height = video.videoHeight;
-
-        const captureCtx = captureCanvas.getContext("2d");
-
-        captureCtx.drawImage(
-            video,
-            0,
-            0,
-            captureCanvas.width,
-            captureCanvas.height
-        );
-
-        const blob = await new Promise(resolve => {
-
-            captureCanvas.toBlob(
-                resolve,
-                "image/jpeg",
-                0.80
-            );
-
-        });
-
-        if (!blob) {
-            throw new Error("Could not capture camera frame.");
-        }
-
-        const formData = new FormData();
-
-        formData.append("image", blob, "camera.jpg");
-
-        const response = await fetch(BACKEND_URL + "/detect", {
-
-            method: "POST",
-
-            body: formData
-
-        });
-
-        if (!response.ok) {
-
-            const errorBody = await response.text();
-
-            throw new Error(
-                "Detection request failed (" +
-                response.status + "): " + errorBody
-            );
-        }
-
-        const data = await response.json();
-
-        if (!running) return;
-
-        if (!Array.isArray(data.detections)) {
-
-            throw new Error(
-                "Backend response does not contain detections."
-            );
-        }
-
-        ctx.clearRect(
-            0,
-            0,
-            canvas.width,
-            canvas.height
-        );
-
-        const allBoxes = data.detections;
-
-        for (const box of allBoxes) {
-            drawBox(box);
-        }
-
-        if (allBoxes.length === 0) {
-
-            setStatus("No objects detected.");
-
-        } else {
-
-            const names = allBoxes.map(box => {
-
-                return `${box.name} (${Math.round(Number(box.conf) * 100)}%)`;
-
-            });
-
-            setStatus(
-                "Detected objects: " +
-                allBoxes.length +
-                "\n" +
-                names.join("\n")
-            );
-        }
-
-        sendDetectionToRobot(allBoxes);
-
-        setDebug(
-            "Backend: Connected\n" +
-            "Detections: " + allBoxes.length + "\n\n" +
-            JSON.stringify(allBoxes, null, 2)
-        );
-
-    }
-
-    catch (error) {
-
-        setStatus(
-            "Detection error: " + error.message
-        );
-
-        setDebug(
-            error.stack || String(error)
-        );
-
-        // Request stop if detection fails.
-        sendRobotMessage("STOP", true);
-
-        delay = 500;
-    }
-
-    finally {
-
-        detecting = false;
-
-        if (running) {
-            timer = setTimeout(detectLoop, delay);
-        }
-    }
+// ---------- DECISION ----------
+function decide([left, centre, right], need, s, now) {
+  if (now < s.reverseUntil) return "REVERSE";
+  if (centre >= need + (s.turning ? 10 : 0)) { s.turning = null; return "FORWARD"; }
+  if (s.turning) return s.turning;             // keep the same side until clear
+  s.turning = left >= right ? "LEFT" : "RIGHT";
+  if (left < need && right < need && centre < need) { s.reverseUntil = now + 400; return "REVERSE"; }
+  return s.turning;
 }
 
+// ---------- OBJECT NAMES (Cosmos 3 Edge on your computer) ----------
+const STOP_WORDS = /\b(person|people|man|woman|child|animal|dog|cat|cow|goat|horse|vehicle|car|bus|truck|motorcycle|motorbike|scooter|bicycle|bike|stairs)\b/;
 
-// ==========================================
-// 15. START CAMERA
-// ==========================================
-
-async function startCamera() {
-
-    if (stream || running) {
-        return;
-    }
-
-    const id = ++requestId;
-
-    startButton.disabled = true;
-
-    try {
-
-        if (!navigator.mediaDevices?.getUserMedia) {
-
-            throw new Error(
-                "Camera access requires HTTPS or localhost."
-            );
-        }
-
-        setStatus("Requesting camera permission...");
-
-        const newStream =
-            await navigator.mediaDevices.getUserMedia({
-
-                audio: false,
-
-                video: {
-
-                    facingMode: {
-                        ideal: "environment"
-                    },
-
-                    width: {
-                        ideal: 640
-                    },
-
-                    height: {
-                        ideal: 640
-                    }
-                }
-            });
-
-        if (id !== requestId) {
-
-            newStream.getTracks().forEach(
-                track => track.stop()
-            );
-
-            return;
-        }
-
-        stream = newStream;
-
-        video.srcObject = stream;
-
-        await video.play();
-
-        if (id !== requestId) return;
-
-        await loadModels();
-
-        if (id !== requestId) return;
-
-        running = true;
-
-        stopButton.disabled = false;
-
-        setStatus("Detection started.");
-
-        detectLoop();
-
-    }
-
-    catch (error) {
-
-        setStatus(
-            "Startup error: " + error.message
-        );
-
-        setDebug(
-            error.stack || String(error)
-        );
-
-        if (id === requestId) {
-            stopCamera(false);
-        }
-
-        startButton.disabled = false;
-    }
+// Reply looks like "person:left, rock:centre" or "none"
+function summarise(text) {
+  const clean = text.replace(/<think>[\s\S]*?<\/think>/g, "").toLowerCase();
+  const seen = []; let stopFor = null;
+  for (const [, name, side] of clean.matchAll(/([a-z][a-z ]*?)\s*:\s*(left|centre|center|right)/g)) {
+    seen.push(name.trim() + " (" + side + ")");
+    const hit = name.match(STOP_WORDS);
+    if (hit) stopFor = hit[1];
+  }
+  return { seen, stopFor, understood: seen.length > 0 || /\bnone\b/.test(clean) };
 }
 
+let aiBusy = false, aiNext = 0, hazard = null, aiRun = 0;
+const snap = document.createElement("canvas");
+snap.width = 480; snap.height = 360;
 
-// ==========================================
-// 16. STOP CAMERA
-// ==========================================
-
-function stopCamera(showMessage = true) {
-
-    sendRobotMessage("CAMERA_STOPPED", true);
-
-    requestId++;
-
-    running = false;
-
-    if (timer !== null) {
-
-        clearTimeout(timer);
-
-        timer = null;
-    }
-
-    if (stream) {
-
-        stream.getTracks().forEach(
-            track => track.stop()
-        );
-
-        stream = null;
-    }
-
-    video.pause();
-
-    video.srcObject = null;
-
-    ctx.clearRect(
-        0,
-        0,
-        canvas.width,
-        canvas.height
-    );
-
-    stopButton.disabled = true;
-
-    startButton.disabled = false;
-
-    if (showMessage) {
-        setStatus("Camera stopped.");
-    }
+function stopObjects(message) {
+  aiRun++; hazard = null;                      // ignore any reply still on its way
+  $("ai").textContent = message;
+  $("objects").textContent = "Objects: -";
 }
 
+// Sends one picture at a time. The camera loop never waits for the answer.
+async function askObjects(now) {
+  const url = $("url").value.trim().replace(/\/+$/, "");
+  if (!$("names").checked || !url || aiBusy || now < aiNext) return;
+  aiBusy = true;
+  const myRun = aiRun, t0 = performance.now();
+  try {
+    snap.getContext("2d").drawImage(video, 0, 0, snap.width, snap.height);
+    const jpeg = await new Promise(r => snap.toBlob(r, "image/jpeg", 0.7));
+    const response = await fetch(url + "/describe", {
+      method: "POST", body: jpeg, signal: AbortSignal.timeout(15000),
+      headers: { "Content-Type": "image/jpeg", "X-Key": $("key").value } });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error);
+    if (myRun !== aiRun) return;
+    const result = summarise(data.text);
+    hazard = result.stopFor;                   // stays until the next reply
+    $("ai").textContent = "Cosmos: " + ((performance.now() - t0) / 1000).toFixed(1) + " s per picture";
+    $("objects").textContent = "Objects: " + (result.understood ? result.seen.join(", ") || "none" : "unclear reply: " + data.text.slice(0, 80));
+    aiNext = performance.now() + 500;
+  } catch (e) {
+    if (myRun !== aiRun) return;
+    stopObjects("Cosmos not reachable: " + e.message + " (floor check still works)");
+    aiNext = performance.now() + 5000;
+  } finally { aiBusy = false; }
+}
 
-// ==========================================
-// 17. BUTTON EVENTS
-// ==========================================
+$("names").onchange = () => stopObjects($("names").checked ? "Cosmos: waiting for first reply" : "Cosmos off");
 
-startButton.addEventListener(
-    "click",
-    startCamera
-);
+// ---------- GPS + COMPASS ----------
+let fix = null, compass = null, goal = null, saving = null;
+let trip = { passUntil: 0, aiming: false };
 
-stopButton.addEventListener(
-    "click",
-    () => stopCamera()
-);
+// Direction the BACK CAMERA faces, in degrees from north
+function cameraHeading(alpha, beta, gamma) {
+  const rad = Math.PI / 180, z = alpha*rad, x = beta*rad, y = gamma*rad;
+  const east  = -Math.cos(z)*Math.sin(y) - Math.sin(z)*Math.sin(x)*Math.cos(y);
+  const north = -Math.sin(z)*Math.sin(y) + Math.cos(z)*Math.sin(x)*Math.cos(y);
+  return (Math.atan2(east, north) / rad + 360) % 360;
+}
 
-connectBleButton.addEventListener(
-    "click",
-    connectRobotBle
-);
+// Distance in metres and bearing from a to b (good for short trips)
+function toGoal(a, b) {
+  const rad = Math.PI / 180;
+  const north = (b.lat - a.lat) * 111320;
+  const east  = (b.lon - a.lon) * 111320 * Math.cos(a.lat * rad);
+  return { distance: Math.hypot(north, east), bearing: (Math.atan2(east, north) / rad + 360) % 360 };
+}
 
-disconnectBleButton.addEventListener(
-    "click",
-    disconnectRobotBle
-);
+function parsePoint(text) {
+  const n = text.split(",").map(v => v.trim() === "" ? NaN : Number(v));
+  return n.length === 2 && Math.abs(n[0]) <= 90 && Math.abs(n[1]) <= 180 ? { lat: n[0], lon: n[1] } : null;
+}
 
+// Obstacles come first, then steer towards the goal
+function navigate(zones, need, error, st, t, now) {
+  const [left, centre, right] = zones;
+  if (st.turning || now < st.reverseUntil || centre < need) {
+    t.aiming = false;
+    const action = decide(zones, need, st, now);
+    if (action === "FORWARD") t.passUntil = now + 1500;      // get past the obstacle first
+    return action;
+  }
+  if (now < t.passUntil) return "FORWARD";
+  t.aiming = Math.abs(error) > (t.aiming ? 12 : 25);
+  if (!t.aiming) return "FORWARD";
+  const side = error > 0 ? "RIGHT" : "LEFT";
+  if ((error > 0 ? right : left) < need) return "FORWARD";   // that side is blocked, carry on
+  return now % 350 < 150 ? side : "STOP";                    // short turns so the compass keeps up
+}
 
-// ==========================================
-// 18. PAGE CLOSE
-// ==========================================
+function goalAction(zones, need, now) {
+  if (!fix || now - fix.at > 10000) { $("nav").textContent = "Waiting for GPS"; return "STOP"; }
+  if (compass === null || now - compass.at > 5000) { $("nav").textContent = "Waiting for compass"; return "STOP"; }
+  if (fix.accuracy > 15) { $("nav").textContent = "GPS too weak: ±" + Math.round(fix.accuracy) + " m"; return "STOP"; }
+  const { distance, bearing } = toGoal(fix, goal);
+  const heading = (compass.value + +$("offset").value + 360) % 360;
+  const error = ((bearing - heading + 540) % 360) - 180;      // -180..180, positive = goal on the right
+  $("nav").textContent = `${distance.toFixed(0)} m to go · heading ${heading.toFixed(0)}° · goal ${bearing.toFixed(0)}° · GPS ±${Math.round(fix.accuracy)} m`;
+  if (distance <= +$("radius").value) return "ARRIVED";
+  return navigate(zones, need, error, state, trip, now);
+}
 
-window.addEventListener("pagehide", () => {
+navigator.geolocation.watchPosition(pos => {
+  const { latitude: lat, longitude: lon, accuracy } = pos.coords;
+  fix = { lat, lon, accuracy, at: performance.now() };
+  saving?.push(fix);
+  if (!goal) $("nav").textContent = "GPS ±" + Math.round(accuracy) + " m" +
+    (compass ? " · heading " + Math.round((compass.value + +$("offset").value + 360) % 360) + "°" : " · no compass yet");
+}, e => $("nav").textContent = "GPS: " + e.message, { enableHighAccuracy: true, maximumAge: 0 });
 
-    sendRobotMessage("STOP", true);
-
-    stopCamera(false);
+addEventListener("deviceorientationabsolute", e => {
+  if (e.alpha === null) return;
+  compass = { value: cameraHeading(e.alpha, e.beta, e.gamma), at: performance.now() };
 });
 
+try { $("dest").value = localStorage.getItem("dest") || ""; } catch {}
+function keepDest() { try { localStorage.setItem("dest", $("dest").value); } catch {} }
 
-// ==========================================
-// 19. INITIALIZE WEBSITE
-// ==========================================
+$("save").onclick = () => {                                   // average 8 seconds of readings
+  halt(); saving = []; $("save").disabled = true; status("Hold still, saving point...");
+  setTimeout(() => {
+    const good = saving.filter(f => f.accuracy <= 15);
+    saving = null; $("save").disabled = false;
+    if (!good.length) return status("GPS too weak, try in open sky");
+    const mean = k => good.reduce((a, f) => a + f[k], 0) / good.length;
+    $("dest").value = mean("lat").toFixed(6) + ", " + mean("lon").toFixed(6);
+    keepDest(); status("Point saved");
+  }, 8000);
+};
 
-updateModelStatus();
+$("go").onclick = () => {
+  const point = parsePoint($("dest").value);
+  if (!point) return status("Enter or save a destination first");
+  if (!floor) return status("Press Learn floor first");
+  if (!characteristic && !$("dry").checked) return status("Connect the robot first");
+  halt(); keepDest(); goal = point; running = true; send("CAM");
+};
 
-updateBleButtons();
+// ---------- ONE CAMERA FRAME ----------
+function frame() {
+  video.requestVideoFrameCallback(frame);
+  const t0 = performance.now();
+  ctx.drawImage(video, 0, 0, W, H);
+  pixels = ctx.getImageData(0, 0, W, H).data;
 
+  let action = held ?? "STOP";
+  if (floor) {
+    const need = +$("need").value;
+    const road = roadClear(pixels, floor, +$("tol").value);
+    if (running && !held) {
+      if (hazard) {                            // person, animal, vehicle or stairs
+        action = "STOP";
+        state = { turning: null, reverseUntil: 0 };
+      } else if (goal) action = goalAction(road.zones, need, t0);
+      else action = decide(road.zones, need, state, t0);
+    }
+
+    ctx.fillStyle = "#0f6";
+    for (const c of road.columns) ctx.fillRect(c.x, H - 2 - c.clear*H*0.54, 2, c.clear*H*0.54);
+    ["zl","zc","zr"].forEach((id, i) => {
+      $(id).textContent = ["L ","C ","R "][i] + road.zones[i] + "%";
+      $(id).style.background = road.zones[i] >= need ? "#2e7d32" : "#c62828";
+    });
+  }
+  if (action === "ARRIVED") { halt(); status("Arrived"); action = "STOP"; }
+  if ((running || held) && !$("dry").checked) keep(action);
+  $("action").textContent = running && hazard ? "STOP: " + hazard : action;
+  if (running) status("Autonomous: " + (performance.now() - t0).toFixed(1) + " ms per frame");
+  askObjects(performance.now());
+}
+
+// ---------- BUTTONS ----------
+function halt() {
+  running = false; held = null; goal = null;
+  trip = { passUntil: 0, aiming: false };
+  state = { turning: null, reverseUntil: 0 };
+  send("REMOTE");                              // firmware stops the motors
+}
+
+$("learn").onclick = () => {
+  if (!pixels) return;
+  halt(); floor = learnFloor(pixels); ready(); status("Floor learned");
+};
+$("start").onclick = () => { halt(); running = true; send("CAM"); };
+$("stop").onclick = () => { halt(); status("Stopped"); };
+$("dry").onchange = () => { halt(); ready(); };
+
+for (const button of document.querySelectorAll(".pad button")) {
+  button.onpointerdown = e => {
+    button.setPointerCapture(e.pointerId);
+    running = false; goal = null; send("CAM"); held = button.dataset.cmd;
+  };
+  button.onpointerup = button.onpointercancel = () => { if (held) halt(); };
+  button.oncontextmenu = e => e.preventDefault();
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) halt(); });
+
+// ---------- CAMERA ----------
+try {
+  video.srcObject = await navigator.mediaDevices.getUserMedia(
+    { video: { facingMode: "environment", width: 640, height: 480, frameRate: { ideal: 60 } } });
+  await video.play();
+  video.requestVideoFrameCallback(frame);
+  status("Point at clear floor, then press Learn floor");
+} catch (e) { status("Camera: " + e.message); }
 </script>
-
 </body>
 </html>
