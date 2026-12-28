@@ -202,21 +202,23 @@ function gpsSteer(action, now) {
   return aiming ? (turn > 0 ? "RIGHT" : "LEFT") : "FORWARD";
 }
 
+const say = text => $("gpsinfo").textContent = text;
 $("dest").value = localStorage.getItem("dest") ?? "";
 $("save").onclick = () => {
-  if (!fix) return status("No GPS fix yet");
+  if (!fix) return say("No GPS fix yet");
   $("dest").value = fix.lat.toFixed(6) + ", " + fix.lon.toFixed(6);
   localStorage.setItem("dest", $("dest").value);
-  status("Spot saved, GPS ±" + fix.acc.toFixed(0) + " m");
+  say("Spot saved, GPS ±" + fix.acc.toFixed(0) + " m");
 };
 $("go").onclick = () => {
   const [lat, lon] = $("dest").value.split(",").map(v => v.trim() === "" ? NaN : Number(v));
-  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return status("Enter latitude, longitude");
-  if ($("start").disabled) return status("Connect robot and learn floor first");
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return say("Enter latitude, longitude, like 12.971600, 77.594600");
+  if ($("start").disabled) return say(floor ? "Press Connect robot first (or tick Test mode)" : "Press Learn floor first");
   localStorage.setItem("dest", $("dest").value);
   target = { lat, lon }; aiming = false; clearUntil = 0;
   state = { turning: null, reverseUntil: 0 };
   held = null; gpsOn = true; running = true; send("CAM");
+  say("Starting...");
 };
 
 // ---------- ONE CAMERA FRAME ----------
