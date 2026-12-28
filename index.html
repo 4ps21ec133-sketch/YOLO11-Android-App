@@ -180,8 +180,14 @@ function cameraHeading(alpha, beta, gamma) {
   const north = -Math.sin(z)*Math.sin(y) + Math.cos(z)*Math.sin(x)*Math.cos(y);
   return (Math.atan2(east, north) * 180/Math.PI + 360) % 360;
 }
+let hx = null, hy = null;                    // averaged compass direction
 window.addEventListener("deviceorientationabsolute", e => {
-  if (e.alpha !== null) heading = cameraHeading(e.alpha, e.beta, e.gamma);
+  if (e.alpha === null) return;
+  const h = rad(cameraHeading(e.alpha, e.beta, e.gamma));
+  if (hx === null) { hx = Math.cos(h); hy = Math.sin(h); }
+  hx += 0.15 * (Math.cos(h) - hx);
+  hy += 0.15 * (Math.sin(h) - hy);
+  heading = (Math.atan2(hy, hx) * 180/Math.PI + 360) % 360;
 });
 navigator.geolocation.watchPosition(
   p => fix = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, at: performance.now() },
@@ -198,8 +204,10 @@ function gpsSteer(action, now) {
   if (left <= 5) { halt(); $("gpsinfo").textContent = "Arrived"; return "STOP"; }
   if (action !== "FORWARD") { clearUntil = now + 1500; return action; }  // avoiding an obstacle
   if (now < clearUntil) return "FORWARD";                             // get past it first
-  aiming = Math.abs(turn) > (aiming ? 10 : 25);
-  return aiming ? (turn > 0 ? "RIGHT" : "LEFT") : "FORWARD";
+  aiming = Math.abs(turn) > (aiming ? 15 : 35);      // ignore small compass wobble
+  if (!aiming) return "FORWARD";
+  if (now % 700 >= 250) return "STOP";               // pause so the compass can catch up
+  return turn > 0 ? "RIGHT" : "LEFT";
 }
 
 const say = text => $("gpsinfo").textContent = text;
