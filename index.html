@@ -23,7 +23,6 @@
 <canvas id="view" width="160" height="120"></canvas>
 <div class="zones"><div id="zl">L</div><div id="zc">C</div><div id="zr">R</div></div>
 <div id="action">STOP</div>
-<div id="objects">Objects: -</div>
 <div id="status">Starting camera...</div>
 
 <button id="connect">Connect robot</button>
@@ -31,13 +30,11 @@
 <button id="start" disabled>Start auto</button>
 <button id="stop">STOP</button>
 
-<hr>
-<label>Destination (latitude, longitude): <input id="dest" placeholder="17.385000, 78.486700"></label>
-<button id="save">Save point here</button>
-<button id="go">Go to point</button>
-<div id="nav">GPS: waiting</div>
-<label>Arrival distance (m): <span id="rv"></span><br><input type="range" id="radius" min="2" max="10" step="1" value="4"></label>
-<label>Compass correction (°): <span id="ov"></span><br><input type="range" id="offset" min="-180" max="180" step="5" value="0"></label>
+<p>GPS (outdoors only)</p>
+<input id="dest" placeholder="latitude, longitude" style="font-size:16px;padding:10px;width:80%;max-width:320px">
+<br><button id="save">Save this spot</button>
+<button id="go">Go to destination</button>
+<div id="gpsinfo">GPS off</div>
 
 <p>Motor test (press and hold)</p>
 <div class="pad">
@@ -47,10 +44,6 @@
   <button data-cmd="RIGHT">Right</button>
 </div>
 
-<label><input type="checkbox" id="names"> Name objects with Cosmos (needs your computer)</label>
-<label>Computer address: <input id="url" placeholder="https://xxxx.trycloudflare.com"></label>
-<label>Secret key: <input id="key" type="password"></label>
-<div id="ai">Cosmos off</div>
 <label><input type="checkbox" id="dry"> Test mode (do not move)</label>
 <label>Clear road needed (%): <span id="nv"></span><br><input type="range" id="need" min="20" max="90" step="5" value="50"></label>
 <label>Floor colour tolerance: <span id="tv"></span><br><input type="range" id="tol" min="1.5" max="6" step="0.25" value="3"></label>
@@ -67,8 +60,9 @@ const ctx = $("view").getContext("2d", { willReadFrequently: true });
 let characteristic = null, floor = null, pixels = null;
 let running = false, held = null;
 let state = { turning: null, reverseUntil: 0 };
+let gpsOn = false, target = null, fix = null, heading = null, aiming = false, clearUntil = 0;
 
-for (const [s, o] of [["need","nv"],["tol","tv"],["radius","rv"],["offset","ov"]]) {
+for (const [s, o] of [["need","nv"],["tol","tv"]]) {
   const show = () => $(o).textContent = $(s).value;
   $(s).oninput = show; show();
 }
@@ -98,6 +92,10 @@ $("connect").onclick = async () => {
     });
     const server = await device.gatt.connect();
     characteristic = await (await server.getPrimaryService(SERVICE)).getCharacteristic(CHAR);
+    try {                                      // ultrasonic "blocked" messages
+      await characteristic.startNotifications();
+      characteristic.addEventListener("characteristicvaluechanged", () => clearUntil = performance.now() + 2000);
+    } catch (e) { console.log("No obstacle messages from robot", e); }
     status("Robot connected"); ready();
   } catch (e) { status("Bluetooth: " + e.message); }
 };
@@ -162,148 +160,63 @@ function decide([left, centre, right], need, s, now) {
   return s.turning;
 }
 
-// ---------- OBJECT NAMES (Cosmos 3 Edge on your computer) ----------
-const STOP_WORDS = /\b(person|people|man|woman|child|animal|dog|cat|cow|goat|horse|vehicle|car|bus|truck|motorcycle|motorbike|scooter|bicycle|bike|stairs)\b/;
-
-// Reply looks like "person:left, rock:centre" or "none"
-function summarise(text) {
-  const clean = text.replace(/<think>[\s\S]*?<\/think>/g, "").toLowerCase();
-  const seen = []; let stopFor = null;
-  for (const [, name, side] of clean.matchAll(/([a-z][a-z ]*?)\s*:\s*(left|centre|center|right)/g)) {
-    seen.push(name.trim() + " (" + side + ")");
-    const hit = name.match(STOP_WORDS);
-    if (hit) stopFor = hit[1];
-  }
-  return { seen, stopFor, understood: seen.length > 0 || /\bnone\b/.test(clean) };
+// ---------- GPS ----------
+const rad = d => d * Math.PI / 180;
+function distanceM(a, b) {
+  const h = Math.sin(rad(b.lat - a.lat)/2)**2 +
+            Math.cos(rad(a.lat))*Math.cos(rad(b.lat))*Math.sin(rad(b.lon - a.lon)/2)**2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(h));
 }
-
-let aiBusy = false, aiNext = 0, hazard = null, aiRun = 0;
-const snap = document.createElement("canvas");
-snap.width = 480; snap.height = 360;
-
-function stopObjects(message) {
-  aiRun++; hazard = null;                      // ignore any reply still on its way
-  $("ai").textContent = message;
-  $("objects").textContent = "Objects: -";
+function bearing(a, b) {
+  const y = Math.sin(rad(b.lon - a.lon)) * Math.cos(rad(b.lat));
+  const x = Math.cos(rad(a.lat))*Math.sin(rad(b.lat)) -
+            Math.sin(rad(a.lat))*Math.cos(rad(b.lat))*Math.cos(rad(b.lon - a.lon));
+  return (Math.atan2(y, x) * 180/Math.PI + 360) % 360;
 }
-
-// Sends one picture at a time. The camera loop never waits for the answer.
-async function askObjects(now) {
-  const url = $("url").value.trim().replace(/\/+$/, "");
-  if (!$("names").checked || !url || aiBusy || now < aiNext) return;
-  aiBusy = true;
-  const myRun = aiRun, t0 = performance.now();
-  try {
-    snap.getContext("2d").drawImage(video, 0, 0, snap.width, snap.height);
-    const jpeg = await new Promise(r => snap.toBlob(r, "image/jpeg", 0.7));
-    const response = await fetch(url + "/describe", {
-      method: "POST", body: jpeg, signal: AbortSignal.timeout(15000),
-      headers: { "Content-Type": "image/jpeg", "X-Key": $("key").value } });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error);
-    if (myRun !== aiRun) return;
-    const result = summarise(data.text);
-    hazard = result.stopFor;                   // stays until the next reply
-    $("ai").textContent = "Cosmos: " + ((performance.now() - t0) / 1000).toFixed(1) + " s per picture";
-    $("objects").textContent = "Objects: " + (result.understood ? result.seen.join(", ") || "none" : "unclear reply: " + data.text.slice(0, 80));
-    aiNext = performance.now() + 500;
-  } catch (e) {
-    if (myRun !== aiRun) return;
-    stopObjects("Cosmos not reachable: " + e.message + " (floor check still works)");
-    aiNext = performance.now() + 5000;
-  } finally { aiBusy = false; }
-}
-
-$("names").onchange = () => stopObjects($("names").checked ? "Cosmos: waiting for first reply" : "Cosmos off");
-
-// ---------- GPS + COMPASS ----------
-let fix = null, compass = null, goal = null, saving = null;
-let trip = { passUntil: 0, aiming: false };
-
-// Direction the BACK CAMERA faces, in degrees from north
+// Compass direction the back camera is facing
 function cameraHeading(alpha, beta, gamma) {
-  const rad = Math.PI / 180, z = alpha*rad, x = beta*rad, y = gamma*rad;
+  const z = rad(alpha), x = rad(beta), y = rad(gamma);
   const east  = -Math.cos(z)*Math.sin(y) - Math.sin(z)*Math.sin(x)*Math.cos(y);
   const north = -Math.sin(z)*Math.sin(y) + Math.cos(z)*Math.sin(x)*Math.cos(y);
-  return (Math.atan2(east, north) / rad + 360) % 360;
+  return (Math.atan2(east, north) * 180/Math.PI + 360) % 360;
 }
-
-// Distance in metres and bearing from a to b (good for short trips)
-function toGoal(a, b) {
-  const rad = Math.PI / 180;
-  const north = (b.lat - a.lat) * 111320;
-  const east  = (b.lon - a.lon) * 111320 * Math.cos(a.lat * rad);
-  return { distance: Math.hypot(north, east), bearing: (Math.atan2(east, north) / rad + 360) % 360 };
-}
-
-function parsePoint(text) {
-  const n = text.split(",").map(v => v.trim() === "" ? NaN : Number(v));
-  return n.length === 2 && Math.abs(n[0]) <= 90 && Math.abs(n[1]) <= 180 ? { lat: n[0], lon: n[1] } : null;
-}
-
-// Obstacles come first, then steer towards the goal
-function navigate(zones, need, error, st, t, now) {
-  const [left, centre, right] = zones;
-  if (st.turning || now < st.reverseUntil || centre < need) {
-    t.aiming = false;
-    const action = decide(zones, need, st, now);
-    if (action === "FORWARD") t.passUntil = now + 1500;      // get past the obstacle first
-    return action;
-  }
-  if (now < t.passUntil) return "FORWARD";
-  t.aiming = Math.abs(error) > (t.aiming ? 12 : 25);
-  if (!t.aiming) return "FORWARD";
-  const side = error > 0 ? "RIGHT" : "LEFT";
-  if ((error > 0 ? right : left) < need) return "FORWARD";   // that side is blocked, carry on
-  return now % 350 < 150 ? side : "STOP";                    // short turns so the compass keeps up
-}
-
-function goalAction(zones, need, now) {
-  if (!fix || now - fix.at > 10000) { $("nav").textContent = "Waiting for GPS"; return "STOP"; }
-  if (compass === null || now - compass.at > 5000) { $("nav").textContent = "Waiting for compass"; return "STOP"; }
-  if (fix.accuracy > 15) { $("nav").textContent = "GPS too weak: ±" + Math.round(fix.accuracy) + " m"; return "STOP"; }
-  const { distance, bearing } = toGoal(fix, goal);
-  const heading = (compass.value + +$("offset").value + 360) % 360;
-  const error = ((bearing - heading + 540) % 360) - 180;      // -180..180, positive = goal on the right
-  $("nav").textContent = `${distance.toFixed(0)} m to go · heading ${heading.toFixed(0)}° · goal ${bearing.toFixed(0)}° · GPS ±${Math.round(fix.accuracy)} m`;
-  if (distance <= +$("radius").value) return "ARRIVED";
-  return navigate(zones, need, error, state, trip, now);
-}
-
-navigator.geolocation.watchPosition(pos => {
-  const { latitude: lat, longitude: lon, accuracy } = pos.coords;
-  fix = { lat, lon, accuracy, at: performance.now() };
-  saving?.push(fix);
-  if (!goal) $("nav").textContent = "GPS ±" + Math.round(accuracy) + " m" +
-    (compass ? " · heading " + Math.round((compass.value + +$("offset").value + 360) % 360) + "°" : " · no compass yet");
-}, e => $("nav").textContent = "GPS: " + e.message, { enableHighAccuracy: true, maximumAge: 0 });
-
-addEventListener("deviceorientationabsolute", e => {
-  if (e.alpha === null) return;
-  compass = { value: cameraHeading(e.alpha, e.beta, e.gamma), at: performance.now() };
+window.addEventListener("deviceorientationabsolute", e => {
+  if (e.alpha !== null) heading = cameraHeading(e.alpha, e.beta, e.gamma);
 });
+navigator.geolocation.watchPosition(
+  p => fix = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, at: performance.now() },
+  e => $("gpsinfo").textContent = "GPS: " + e.message,
+  { enableHighAccuracy: true, maximumAge: 0 });
 
-try { $("dest").value = localStorage.getItem("dest") || ""; } catch {}
-function keepDest() { try { localStorage.setItem("dest", $("dest").value); } catch {} }
+// The camera decides first. GPS only steers when the road ahead is clear.
+function gpsSteer(action, now) {
+  if (!fix || now - fix.at > 5000 || fix.acc > 20) { $("gpsinfo").textContent = "Waiting for good GPS"; return "STOP"; }
+  if (heading === null) { $("gpsinfo").textContent = "No compass reading"; return "STOP"; }
+  const left = distanceM(fix, target);
+  const turn = (bearing(fix, target) - heading + 540) % 360 - 180;   // -180..180
+  $("gpsinfo").textContent = `${left.toFixed(0)} m to go, turn ${turn.toFixed(0)}°, GPS ±${fix.acc.toFixed(0)} m`;
+  if (left <= 5) { halt(); $("gpsinfo").textContent = "Arrived"; return "STOP"; }
+  if (action !== "FORWARD") { clearUntil = now + 1500; return action; }  // avoiding an obstacle
+  if (now < clearUntil) return "FORWARD";                             // get past it first
+  aiming = Math.abs(turn) > (aiming ? 10 : 25);
+  return aiming ? (turn > 0 ? "RIGHT" : "LEFT") : "FORWARD";
+}
 
-$("save").onclick = () => {                                   // average 8 seconds of readings
-  halt(); saving = []; $("save").disabled = true; status("Hold still, saving point...");
-  setTimeout(() => {
-    const good = saving.filter(f => f.accuracy <= 15);
-    saving = null; $("save").disabled = false;
-    if (!good.length) return status("GPS too weak, try in open sky");
-    const mean = k => good.reduce((a, f) => a + f[k], 0) / good.length;
-    $("dest").value = mean("lat").toFixed(6) + ", " + mean("lon").toFixed(6);
-    keepDest(); status("Point saved");
-  }, 8000);
+$("dest").value = localStorage.getItem("dest") ?? "";
+$("save").onclick = () => {
+  if (!fix) return status("No GPS fix yet");
+  $("dest").value = fix.lat.toFixed(6) + ", " + fix.lon.toFixed(6);
+  localStorage.setItem("dest", $("dest").value);
+  status("Spot saved, GPS ±" + fix.acc.toFixed(0) + " m");
 };
-
 $("go").onclick = () => {
-  const point = parsePoint($("dest").value);
-  if (!point) return status("Enter or save a destination first");
-  if (!floor) return status("Press Learn floor first");
-  if (!characteristic && !$("dry").checked) return status("Connect the robot first");
-  halt(); keepDest(); goal = point; running = true; send("CAM");
+  const [lat, lon] = $("dest").value.split(",").map(v => v.trim() === "" ? NaN : Number(v));
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return status("Enter latitude, longitude");
+  if ($("start").disabled) return status("Connect robot and learn floor first");
+  localStorage.setItem("dest", $("dest").value);
+  target = { lat, lon }; aiming = false; clearUntil = 0;
+  state = { turning: null, reverseUntil: 0 };
+  held = null; gpsOn = true; running = true; send("CAM");
 };
 
 // ---------- ONE CAMERA FRAME ----------
@@ -318,11 +231,8 @@ function frame() {
     const need = +$("need").value;
     const road = roadClear(pixels, floor, +$("tol").value);
     if (running && !held) {
-      if (hazard) {                            // person, animal, vehicle or stairs
-        action = "STOP";
-        state = { turning: null, reverseUntil: 0 };
-      } else if (goal) action = goalAction(road.zones, need, t0);
-      else action = decide(road.zones, need, state, t0);
+      action = decide(road.zones, need, state, t0);
+      if (gpsOn) action = gpsSteer(action, t0);
     }
 
     ctx.fillStyle = "#0f6";
@@ -332,17 +242,14 @@ function frame() {
       $(id).style.background = road.zones[i] >= need ? "#2e7d32" : "#c62828";
     });
   }
-  if (action === "ARRIVED") { halt(); status("Arrived"); action = "STOP"; }
   if ((running || held) && !$("dry").checked) keep(action);
-  $("action").textContent = running && hazard ? "STOP: " + hazard : action;
+  $("action").textContent = action;
   if (running) status("Autonomous: " + (performance.now() - t0).toFixed(1) + " ms per frame");
-  askObjects(performance.now());
 }
 
 // ---------- BUTTONS ----------
 function halt() {
-  running = false; held = null; goal = null;
-  trip = { passUntil: 0, aiming: false };
+  running = false; held = null; gpsOn = false;
   state = { turning: null, reverseUntil: 0 };
   send("REMOTE");                              // firmware stops the motors
 }
@@ -351,14 +258,14 @@ $("learn").onclick = () => {
   if (!pixels) return;
   halt(); floor = learnFloor(pixels); ready(); status("Floor learned");
 };
-$("start").onclick = () => { halt(); running = true; send("CAM"); };
+$("start").onclick = () => { held = null; gpsOn = false; running = true; send("CAM"); };
 $("stop").onclick = () => { halt(); status("Stopped"); };
 $("dry").onchange = () => { halt(); ready(); };
 
 for (const button of document.querySelectorAll(".pad button")) {
   button.onpointerdown = e => {
     button.setPointerCapture(e.pointerId);
-    running = false; goal = null; send("CAM"); held = button.dataset.cmd;
+    running = false; gpsOn = false; send("CAM"); held = button.dataset.cmd;
   };
   button.onpointerup = button.onpointercancel = () => { if (held) halt(); };
   button.oncontextmenu = e => e.preventDefault();
