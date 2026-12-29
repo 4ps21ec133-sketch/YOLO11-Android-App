@@ -236,6 +236,9 @@ function adaptFloor(p, zones, need, tol, moving, now) {
 // ---------- STUCK? REVERSE 1 m, THEN CARRY ON ----------
 const STILL_MS = 3000;       // driving, but the camera picture does not change
 const NO_WAY_MS = 8000;      // only turning or blocked, no real forward movement
+const BLOCKED_TURN_MS = 4000;  // turning this long with something ahead
+let zonesNow = [100, 100, 100], boxedSince = null, lastTurn = null;
+let turnUntil = 0, escapeSide = null;    // turn away after reversing
 const MAX_BACKS = 3;         // in one minute, then stop completely
 let motion = 99, snapshot = null, snapshotAt = 0, blockedAt = -1e9;
 let backUntil = 0, stillSince = null, noWaySince = null, forwardSince = null, backs = [];
@@ -250,13 +253,20 @@ function measureMotion(p, now) {
   $("stuckInfo").textContent = "Picture change: " + motion.toFixed(1);
 }
 
-function resetStuck() { backUntil = 0; stillSince = noWaySince = forwardSince = null; backs = []; }
-const backingUp = now => now < backUntil;
+function resetStuck() { backUntil = turnUntil = 0; escapeSide = null; stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; backs = []; }
+const backingUp = now => now < turnUntil;          // reversing, then turning away
+
+// Reverse first, then turn to whichever side the camera sees as more open
+function escapeCmd(now) {
+  if (now < backUntil) return "REVERSE";
+  escapeSide ??= zonesNow[0] >= zonesNow[2] ? "LEFT" : "RIGHT";
+  return escapeSide;
+}
 
 // Look at each drive command and start reversing when the robot is not getting anywhere
 function watchStuck(cmd, centreBlocked, now) {
   if (backingUp(now)) return;
-  if (!$("unstick").checked) { stillSince = noWaySince = null; return; }
+  if (!$("unstick").checked) { stillSince = noWaySince = boxedSince = lastTurn = null; return; }
   const tofBlocked = now - blockedAt < 500;         // ESP32 is turning away by itself
   const turning = cmd === "LEFT" || cmd === "RIGHT" || (cmd === "FORWARD" && tofBlocked);
 
@@ -264,18 +274,31 @@ function watchStuck(cmd, centreBlocked, now) {
 
   if (cmd === "FORWARD" && !tofBlocked) {
     forwardSince ??= now;
-    if (now - forwardSince > 1000) noWaySince = null;
+    if (now - forwardSince > 500) { noWaySince = null; lastTurn = null; }
   } else {
     forwardSince = null;
     if (turning || (cmd === "STOP" && centreBlocked)) noWaySince ??= now;
     else if (cmd === "STOP") noWaySince = null;     // waiting for GPS etc: not stuck
   }
 
-  const still = stillSince !== null && now - stillSince > STILL_MS;
-  const noWay = noWaySince !== null && now - noWaySince > NO_WAY_MS;
-  if (!still && !noWay) return;
+  // straight from the camera: left, centre and right are all blocked
+  const need = +$("need").value;
+  if (zonesNow.every(z => z < need)) boxedSince ??= now; else boxedSince = null;
+  const boxed = boxedSince !== null && now - boxedSince > (clearSince !== null ? 3000 : 500);  // 3 s: time to learn a new floor
 
-  stillSince = noWaySince = forwardSince = null;
+  // right, then left (or the reverse) with something ahead: it is only rocking in place
+  const ahead = centreBlocked || tofBlocked;
+  let rocking = false;
+  if (cmd === "LEFT" || cmd === "RIGHT") {
+    rocking = ahead && lastTurn !== null && lastTurn !== cmd;
+    lastTurn = cmd;
+  }
+
+  const still = stillSince !== null && now - stillSince > STILL_MS;
+  const noWay = noWaySince !== null && now - noWaySince > (ahead ? BLOCKED_TURN_MS : NO_WAY_MS);
+  if (!still && !noWay && !boxed && !rocking) return;
+
+  stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null;
   backs = backs.filter(t => now - t < 60000);
   if (backs.length >= MAX_BACKS) {
     resetStuck(); cancelGps(); cancelNav(); halt();
@@ -283,8 +306,12 @@ function watchStuck(cmd, centreBlocked, now) {
   }
   backs.push(now);
   backUntil = now + 1000 * (+$("perM").value || 5);   // time needed for 1 m
+  // then turn about 45 degrees. A typed GPS route keeps its heading
+  turnUntil = backUntil + (gps ? 0 : 500 * (+$("turnSec").value || 2.5));
+  escapeSide = null;
   state = { turning: null, reverseUntil: 0 };
-  if (nav) Object.assign(nav, { mode: nav.known ? "aim" : "drive", dir: 0, leg: null, side: null, blocked: 0 });
+  // on a trip: go straight a short way past the spot before aiming at the goal again
+  if (nav) Object.assign(nav, { mode: "settle", next: "pass", wait: 0, dir: 0, leg: null, side: null, blocked: 0 });
 }
 
 // ---------- DECISION ----------
@@ -310,10 +337,11 @@ function frame() {
   if (floor) {
     const need = +$("need").value;
     const road = roadClear(pixels, floor, +$("tol").value);
+    zonesNow = road.zones;
     const moving = (running || nav || gps) && !held;
     const studying = adaptFloor(pixels, road.zones, need, +$("tol").value, moving, t0);
     if (running && !held) {
-      if (backingUp(t0)) action = "REVERSE";
+      if (backingUp(t0)) action = escapeCmd(t0);
       else {
         if (studying) { action = "STOP"; state = { turning: null, reverseUntil: 0 }; }
         else action = decide(road.zones, need, state, t0);
@@ -553,7 +581,7 @@ setInterval(() => {
   if (!characteristic && !$("dry").checked) { gps = null; return tell("Robot disconnected"); }
   const centre = parseInt($("zc").textContent.slice(2));      // C % from the camera
   const now = performance.now();
-  if (backingUp(now)) { gpsCmd = "REVERSE"; gps.last = now; tell("Stuck: reversing 1 m"); }
+  if (backingUp(now)) { gpsCmd = escapeCmd(now); gps.last = now; tell("Stuck: reversing 1 m"); }
   else {
     gpsCmd = gpsStep(centre, +$("need").value, now);
     if (gps) watchStuck(gpsCmd, centre < +$("need").value, now);
@@ -763,7 +791,7 @@ setInterval(() => {
   if (!characteristic && !$("dry").checked) return endNav("Robot disconnected");
   const now = performance.now();
   readRoad(now);
-  if (backingUp(now)) { navCmd = "REVERSE"; nav.last = now; ntell("Stuck: reversing 1 m"); }
+  if (backingUp(now)) { navCmd = escapeCmd(now); nav.last = now; ntell("Stuck: backing away"); }
   else {
     navCmd = navStep(lastRoad, +$("need").value, now);
     if (nav) watchStuck(navCmd, lastRoad[1] < +$("need").value, now);
