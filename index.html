@@ -234,11 +234,11 @@ function adaptFloor(p, zones, need, tol, moving, now) {
 }
 
 // ---------- STUCK? REVERSE 1 m, THEN CARRY ON ----------
-const STILL_MS = 3000;       // driving, but the camera picture does not change
+const STILL_MS = 1000;       // driving, but the camera picture does not change
 const NO_WAY_MS = 8000;      // only turning or blocked, no real forward movement
-const BLOCKED_TURN_MS = 4000;  // turning this long with something ahead
+const BLOCKED_TURN_MS = 1500;  // turning this long with something ahead
 let zonesNow = [100, 100, 100], boxedSince = null, lastTurn = null;
-let turnUntil = 0, escapeSide = null;    // turn away after reversing
+let turnUntil = 0, forwardUntil = 0, escapeSide = null, lastEscape = null;  // reverse, turn, forward
 const MAX_BACKS = 3;         // in one minute, then stop completely
 let motion = 99, snapshot = null, snapshotAt = 0, blockedAt = -1e9;
 let backUntil = 0, stillSince = null, noWaySince = null, forwardSince = null, backs = [];
@@ -253,14 +253,17 @@ function measureMotion(p, now) {
   $("stuckInfo").textContent = "Picture change: " + motion.toFixed(1);
 }
 
-function resetStuck() { backUntil = turnUntil = 0; escapeSide = null; stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; backs = []; }
-const backingUp = now => now < turnUntil;          // reversing, then turning away
+function resetStuck() { backUntil = turnUntil = forwardUntil = 0; escapeSide = lastEscape = null; stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; backs = []; }
+const backingUp = now => now < forwardUntil;       // reverse, turn away, then forward
 
-// Reverse first, then turn to whichever side the camera sees as more open
+// Reverse, turn 60 degrees to the more open side, then move forward
 function escapeCmd(now) {
   if (now < backUntil) return "REVERSE";
-  escapeSide ??= zonesNow[0] >= zonesNow[2] ? "LEFT" : "RIGHT";
-  return escapeSide;
+  // stuck again: keep turning the same way, so it does not rock left and right
+  escapeSide ??= backs.length > 1 && lastEscape ? lastEscape : zonesNow[0] >= zonesNow[2] ? "LEFT" : "RIGHT";
+  lastEscape = escapeSide;
+  if (now < turnUntil) return escapeSide;
+  return zonesNow[1] >= +$("need").value ? "FORWARD" : escapeSide;   // never drive into a blocked view
 }
 
 // Look at each drive command and start reversing when the robot is not getting anywhere
@@ -284,7 +287,7 @@ function watchStuck(cmd, centreBlocked, now) {
   // straight from the camera: left, centre and right are all blocked
   const need = +$("need").value;
   if (zonesNow.every(z => z < need)) boxedSince ??= now; else boxedSince = null;
-  const boxed = boxedSince !== null && now - boxedSince > (clearSince !== null ? 3000 : 500);  // 3 s: time to learn a new floor
+  const boxed = boxedSince !== null && now - boxedSince > (clearSince !== null ? 1600 : 30);  // 1.6 s only to learn a new floor
 
   // right, then left (or the reverse) with something ahead: it is only rocking in place
   const ahead = centreBlocked || tofBlocked;
@@ -295,7 +298,8 @@ function watchStuck(cmd, centreBlocked, now) {
   }
 
   const still = stillSince !== null && now - stillSince > STILL_MS;
-  const noWay = noWaySince !== null && now - noWaySince > (ahead ? BLOCKED_TURN_MS : NO_WAY_MS);
+  const planned = gps?.turning || nav?.mode === "aim";   // a route turn: give it time
+  const noWay = noWaySince !== null && now - noWaySince > (ahead && !planned ? BLOCKED_TURN_MS : NO_WAY_MS);
   if (!still && !noWay && !boxed && !rocking) return;
 
   stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null;
@@ -306,8 +310,8 @@ function watchStuck(cmd, centreBlocked, now) {
   }
   backs.push(now);
   backUntil = now + 1000 * (+$("perM").value || 5);   // time needed for 1 m
-  // then turn about 45 degrees. A typed GPS route keeps its heading
-  turnUntil = backUntil + (gps ? 0 : 500 * (+$("turnSec").value || 2.5));
+  turnUntil = backUntil + 1000 * (+$("turnSec").value || 2.5) * 60 / 90;   // 60 degrees
+  forwardUntil = turnUntil + 500 * (+$("perM").value || 5);                // about half a metre
   escapeSide = null;
   state = { turning: null, reverseUntil: 0 };
   // on a trip: go straight a short way past the spot before aiming at the goal again
@@ -581,7 +585,7 @@ setInterval(() => {
   if (!characteristic && !$("dry").checked) { gps = null; return tell("Robot disconnected"); }
   const centre = parseInt($("zc").textContent.slice(2));      // C % from the camera
   const now = performance.now();
-  if (backingUp(now)) { gpsCmd = escapeCmd(now); gps.last = now; tell("Stuck: reversing 1 m"); }
+  if (backingUp(now)) { gpsCmd = escapeCmd(now); gps.last = now; gps.prev = gyro; tell("Stuck: finding another way"); }
   else {
     gpsCmd = gpsStep(centre, +$("need").value, now);
     if (gps) watchStuck(gpsCmd, centre < +$("need").value, now);
