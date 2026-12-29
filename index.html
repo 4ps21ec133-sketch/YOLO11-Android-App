@@ -42,8 +42,11 @@
 <label><input type="checkbox" id="adapt" checked> Learn new floor while driving (needs ToF)</label>
 <div id="learnInfo">ToF: no data</div>
 <label><input type="checkbox" id="unstick" checked> Reverse 1 m when stuck (nothing checks behind)</label>
-<label>Stuck if picture changes less than: <input id="still" type="number" value="4" min="1" max="30" step="0.5" style="width:55px"></label>
+<label>Stuck if picture changes less than: <input id="still" type="number" value="3" min="1" max="30" step="0.5" style="width:55px"></label>
+<label>Decide stuck after (seconds): <input id="wait" type="number" value="1" min="0.6" max="5" step="0.1" style="width:55px"></label>
+<label>Stop after this many stuck tries in a minute (0 = never stop): <input id="tries" type="number" value="0" min="0" max="50" style="width:55px"></label>
 <div id="stuckInfo">Picture change: -</div>
+<div id="whyStuck" style="color:#ffd54f"></div>
 <label>Clear road needed (%): <span id="nv"></span><br><input type="range" id="need" min="20" max="90" step="5" value="50"></label>
 <label>Floor colour tolerance: <span id="tv"></span><br><input type="range" id="tol" min="1.5" max="6" step="0.25" value="3"></label>
 
@@ -234,18 +237,17 @@ function adaptFloor(p, zones, need, tol, moving, now) {
 }
 
 // ---------- STUCK? REVERSE 1 m, THEN CARRY ON ----------
-const STILL_MS = 1000;       // driving, but the camera picture does not change
-const NO_WAY_MS = 8000;      // only turning or blocked, no real forward movement
-const BLOCKED_TURN_MS = 1500;  // turning this long with something ahead
-let zonesNow = [100, 100, 100], boxedSince = null, lastTurn = null;
-let turnUntil = 0, forwardUntil = 0, escapeSide = null, lastEscape = null;  // reverse, turn, forward
-const MAX_BACKS = 3;         // in one minute, then stop completely
+let zonesNow = [100, 100, 100], boxedSince = null, lastTurn = null, flips = 0;
+// getting unstuck: reverse, pause, turn 50, look, turn 20 more while blocked, then drive on
+const FIRST_TURN = 50, NEXT_TURN = 20;      // degrees
+const FIRST_PAUSE = 10, NEXT_PAUSE = 5;     // ms (a new camera picture is also needed)
+let esc = null, lastEscape = null, frameNo = 0;
 let motion = 99, snapshot = null, snapshotAt = 0, blockedAt = -1e9;
-let backUntil = 0, stillSince = null, noWaySince = null, forwardSince = null, backs = [];
+let stillSince = null, noWaySince = null, forwardSince = null, backs = [];
 
-// How much the picture changed during the last second (0 = not at all)
+// How much the picture changed in the last 0.3 seconds (0 = not at all)
 function measureMotion(p, now) {
-  if (now - snapshotAt < 1000) return;
+  if (now - snapshotAt < 300) return;
   const grey = [];
   for (let i = 0; i < p.length; i += 16) grey.push((p[i] + p[i + 1] + p[i + 2]) / 3);
   if (snapshot) motion = grey.reduce((s, v, k) => s + Math.abs(v - snapshot[k]), 0) / grey.length;
@@ -253,17 +255,44 @@ function measureMotion(p, now) {
   $("stuckInfo").textContent = "Picture change: " + motion.toFixed(1);
 }
 
-function resetStuck() { backUntil = turnUntil = forwardUntil = 0; escapeSide = lastEscape = null; stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; backs = []; }
-const backingUp = now => now < forwardUntil;       // reverse, turn away, then forward
+function resetStuck() { esc = lastEscape = null; stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; flips = 0; backs = []; }
+const backingUp = () => esc !== null;              // true until it is out
 
-// Reverse, turn 60 degrees to the more open side, then move forward
+function phase(name, now, ms) { Object.assign(esc, { phase: name, until: now + ms, frame: frameNo }); }
+const turnMs = deg => 1000 * (+$("turnSec").value || 2.5) * deg / 90;
+const obstacle = now => zonesNow[1] < +$("need").value || now - blockedAt < 500;   // camera or ToF
+
+// Called while stuck: gives the next drive command
 function escapeCmd(now) {
-  if (now < backUntil) return "REVERSE";
-  // stuck again: keep turning the same way, so it does not rock left and right
-  escapeSide ??= backs.length > 1 && lastEscape ? lastEscape : zonesNow[0] >= zonesNow[2] ? "LEFT" : "RIGHT";
-  lastEscape = escapeSide;
-  if (now < turnUntil) return escapeSide;
-  return zonesNow[1] >= +$("need").value ? "FORWARD" : escapeSide;   // never drive into a blocked view
+  if (esc.phase === "back") {
+    if (now < esc.until) return "REVERSE";
+    phase("pause", now, FIRST_PAUSE);
+  }
+  if (esc.phase === "pause") {
+    // stand still until the camera has delivered two new pictures
+    if (now < esc.until || frameNo < esc.frame + 2) return "STOP";
+    if (!esc.side) {                              // first turn: pick the more open side and keep it
+      esc.side = backs.length > 1 && lastEscape ? lastEscape : zonesNow[0] >= zonesNow[2] ? "LEFT" : "RIGHT";
+      lastEscape = esc.side;
+      esc.turned = FIRST_TURN;
+      phase("turn", now, turnMs(FIRST_TURN));
+    } else if (!obstacle(now)) {
+      esc = null;                                 // clear: drive on until stuck again
+      return "FORWARD";
+    } else if (esc.turned >= 360) {               // looked all round: back up again
+      Object.assign(esc, { side: null, turned: 0 });
+      phase("back", now, 1000 * (+$("perM").value || 5));
+      return "REVERSE";
+    } else {
+      esc.turned += NEXT_TURN;
+      phase("turn", now, turnMs(NEXT_TURN));
+    }
+  }
+  if (esc.phase === "turn") {
+    if (now < esc.until) return esc.side;
+    phase("pause", now, NEXT_PAUSE);
+  }
+  return "STOP";
 }
 
 // Look at each drive command and start reversing when the robot is not getting anywhere
@@ -277,7 +306,7 @@ function watchStuck(cmd, centreBlocked, now) {
 
   if (cmd === "FORWARD" && !tofBlocked) {
     forwardSince ??= now;
-    if (now - forwardSince > 500) { noWaySince = null; lastTurn = null; }
+    if (now - forwardSince > 500) { noWaySince = null; lastTurn = null; flips = 0; }
   } else {
     forwardSince = null;
     if (turning || (cmd === "STOP" && centreBlocked)) noWaySince ??= now;
@@ -293,26 +322,29 @@ function watchStuck(cmd, centreBlocked, now) {
   const ahead = centreBlocked || tofBlocked;
   let rocking = false;
   if (cmd === "LEFT" || cmd === "RIGHT") {
-    rocking = ahead && lastTurn !== null && lastTurn !== cmd;
+    if (lastTurn !== null && lastTurn !== cmd) flips++;
+    rocking = flips >= 2 || (ahead && flips >= 1);
     lastTurn = cmd;
   }
 
-  const still = stillSince !== null && now - stillSince > STILL_MS;
+  const wait = 1000 * Math.max(0.6, +$("wait").value || 1);
+  const still = stillSince !== null && now - stillSince > wait;
   const planned = gps?.turning || nav?.mode === "aim";   // a route turn: give it time
-  const noWay = noWaySince !== null && now - noWaySince > (ahead && !planned ? BLOCKED_TURN_MS : NO_WAY_MS);
+  const noWay = noWaySince !== null && now - noWaySince > (ahead && !planned ? 1.2 * wait : 4 * wait);
   if (!still && !noWay && !boxed && !rocking) return;
 
-  stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null;
+  $("whyStuck").textContent = "Last stuck: " + (boxed ? "all sides blocked" : rocking ? "rocking right and left" :
+    still ? "picture not changing" : "turning too long");
+  stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; flips = 0;
   backs = backs.filter(t => now - t < 60000);
-  if (backs.length >= MAX_BACKS) {
+  const limit = +$("tries").value || 0;
+  if (limit && backs.length >= limit) {
     resetStuck(); cancelGps(); cancelNav(); halt();
-    return status("Stopped: still stuck after " + MAX_BACKS + " tries. Please move the robot");
+    return status("Stopped: still stuck after " + limit + " tries. Please move the robot");
   }
   backs.push(now);
-  backUntil = now + 1000 * (+$("perM").value || 5);   // time needed for 1 m
-  turnUntil = backUntil + 1000 * (+$("turnSec").value || 2.5) * 60 / 90;   // 60 degrees
-  forwardUntil = turnUntil + 500 * (+$("perM").value || 5);                // about half a metre
-  escapeSide = null;
+  esc = { side: null, turned: 0 };
+  phase("back", now, 1000 * (+$("perM").value || 5));    // time needed for 1 m
   state = { turning: null, reverseUntil: 0 };
   // on a trip: go straight a short way past the spot before aiming at the goal again
   if (nav) Object.assign(nav, { mode: "settle", next: "pass", wait: 0, dir: 0, leg: null, side: null, blocked: 0 });
@@ -336,6 +368,7 @@ function frame() {
   pixels = ctx.getImageData(0, 0, W, H).data;
 
   let action = held ?? "STOP";
+  frameNo++;
   measureMotion(pixels, t0);
   if (!(running || nav || gps) || held) resetStuck();
   if (floor) {
