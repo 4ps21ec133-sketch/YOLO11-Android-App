@@ -41,6 +41,9 @@
 <label><input type="checkbox" id="dry"> Test mode (do not move)</label>
 <label><input type="checkbox" id="adapt" checked> Learn new floor while driving (needs ToF)</label>
 <div id="learnInfo">ToF: no data</div>
+<label><input type="checkbox" id="unstick" checked> Reverse 1 m when stuck (nothing checks behind)</label>
+<label>Stuck if picture changes less than: <input id="still" type="number" value="4" min="1" max="30" step="0.5" style="width:55px"></label>
+<div id="stuckInfo">Picture change: -</div>
 <label>Clear road needed (%): <span id="nv"></span><br><input type="range" id="need" min="20" max="90" step="5" value="50"></label>
 <label>Floor colour tolerance: <span id="tv"></span><br><input type="range" id="tol" min="1.5" max="6" step="0.25" value="3"></label>
 
@@ -62,7 +65,12 @@
 <h3>Go to a place</h3>
 <div id="startAt" style="font-size:18px;margin:6px">Start: finding your location...</div>
 <p><a href="https://www.google.com/maps" target="_blank" style="color:#9cf">Open Google Maps</a>, long-press the place, copy the two numbers and paste them here.<br>
-  <input id="dest" placeholder="12.971600, 77.594600" style="width:90%;max-width:400px;font-size:17px"></p>
+  <input id="dest" placeholder="Place name, or 12.971600, 77.594600" style="width:90%;max-width:400px;font-size:17px"></p>
+<button id="search">Search place</button>
+<div id="results"></div>
+<label><input type="checkbox" id="follow" checked> Keep map on my position</label>
+<div id="live" style="font-size:20px;margin:6px"></div>
+<progress id="bar" max="100" value="0" style="width:90%;max-width:400px"></progress>
 <div id="map" style="height:300px;max-width:420px;margin:8px auto;border-radius:8px"></div>
 <div style="font-size:13px">Tap the map to choose the destination</div>
 <label><input type="checkbox" id="paths" checked> Follow footpaths on the map (needs internet)</label>
@@ -184,6 +192,7 @@ let tofMm = 0, tofAt = 0, clearSince = null, lastBlend = 0;
 function onRobotMessage(e) {
   const text = new TextDecoder().decode(e.target.value);
   if (text.startsWith("T:")) { tofMm = +text.slice(2); tofAt = performance.now(); }
+  if (text === "BLOCKED") blockedAt = performance.now();
 }
 
 // Returns true while the robot should stand still and study a new floor
@@ -224,6 +233,60 @@ function adaptFloor(p, zones, need, tol, moving, now) {
   return false;
 }
 
+// ---------- STUCK? REVERSE 1 m, THEN CARRY ON ----------
+const STILL_MS = 3000;       // driving, but the camera picture does not change
+const NO_WAY_MS = 8000;      // only turning or blocked, no real forward movement
+const MAX_BACKS = 3;         // in one minute, then stop completely
+let motion = 99, snapshot = null, snapshotAt = 0, blockedAt = -1e9;
+let backUntil = 0, stillSince = null, noWaySince = null, forwardSince = null, backs = [];
+
+// How much the picture changed during the last second (0 = not at all)
+function measureMotion(p, now) {
+  if (now - snapshotAt < 1000) return;
+  const grey = [];
+  for (let i = 0; i < p.length; i += 16) grey.push((p[i] + p[i + 1] + p[i + 2]) / 3);
+  if (snapshot) motion = grey.reduce((s, v, k) => s + Math.abs(v - snapshot[k]), 0) / grey.length;
+  snapshot = grey; snapshotAt = now;
+  $("stuckInfo").textContent = "Picture change: " + motion.toFixed(1);
+}
+
+function resetStuck() { backUntil = 0; stillSince = noWaySince = forwardSince = null; backs = []; }
+const backingUp = now => now < backUntil;
+
+// Look at each drive command and start reversing when the robot is not getting anywhere
+function watchStuck(cmd, centreBlocked, now) {
+  if (backingUp(now)) return;
+  if (!$("unstick").checked) { stillSince = noWaySince = null; return; }
+  const tofBlocked = now - blockedAt < 500;         // ESP32 is turning away by itself
+  const turning = cmd === "LEFT" || cmd === "RIGHT" || (cmd === "FORWARD" && tofBlocked);
+
+  if (cmd !== "STOP" && motion < +$("still").value) stillSince ??= now; else stillSince = null;
+
+  if (cmd === "FORWARD" && !tofBlocked) {
+    forwardSince ??= now;
+    if (now - forwardSince > 1000) noWaySince = null;
+  } else {
+    forwardSince = null;
+    if (turning || (cmd === "STOP" && centreBlocked)) noWaySince ??= now;
+    else if (cmd === "STOP") noWaySince = null;     // waiting for GPS etc: not stuck
+  }
+
+  const still = stillSince !== null && now - stillSince > STILL_MS;
+  const noWay = noWaySince !== null && now - noWaySince > NO_WAY_MS;
+  if (!still && !noWay) return;
+
+  stillSince = noWaySince = forwardSince = null;
+  backs = backs.filter(t => now - t < 60000);
+  if (backs.length >= MAX_BACKS) {
+    resetStuck(); cancelGps(); cancelNav(); halt();
+    return status("Stopped: still stuck after " + MAX_BACKS + " tries. Please move the robot");
+  }
+  backs.push(now);
+  backUntil = now + 1000 * (+$("perM").value || 5);   // time needed for 1 m
+  state = { turning: null, reverseUntil: 0 };
+  if (nav) Object.assign(nav, { mode: nav.known ? "aim" : "drive", dir: 0, leg: null, side: null, blocked: 0 });
+}
+
 // ---------- DECISION ----------
 function decide([left, centre, right], need, s, now) {
   if (now < s.reverseUntil) return "REVERSE";
@@ -242,14 +305,21 @@ function frame() {
   pixels = ctx.getImageData(0, 0, W, H).data;
 
   let action = held ?? "STOP";
+  measureMotion(pixels, t0);
+  if (!(running || nav || gps) || held) resetStuck();
   if (floor) {
     const need = +$("need").value;
     const road = roadClear(pixels, floor, +$("tol").value);
     const moving = (running || nav || gps) && !held;
     const studying = adaptFloor(pixels, road.zones, need, +$("tol").value, moving, t0);
     if (running && !held) {
-      if (studying) { action = "STOP"; state = { turning: null, reverseUntil: 0 }; }
-      else action = decide(road.zones, need, state, t0);
+      if (backingUp(t0)) action = "REVERSE";
+      else {
+        if (studying) { action = "STOP"; state = { turning: null, reverseUntil: 0 }; }
+        else action = decide(road.zones, need, state, t0);
+        watchStuck(action, road.zones[1] < need, t0);
+        if (!running) action = "STOP";              // gave up
+      }
     }
 
     ctx.fillStyle = "#0f6";
@@ -482,7 +552,12 @@ setInterval(() => {
   if (!gps) return;
   if (!characteristic && !$("dry").checked) { gps = null; return tell("Robot disconnected"); }
   const centre = parseInt($("zc").textContent.slice(2));      // C % from the camera
-  gpsCmd = gpsStep(centre, +$("need").value, performance.now());
+  const now = performance.now();
+  if (backingUp(now)) { gpsCmd = "REVERSE"; gps.last = now; tell("Stuck: reversing 1 m"); }
+  else {
+    gpsCmd = gpsStep(centre, +$("need").value, now);
+    if (gps) watchStuck(gpsCmd, centre < +$("need").value, now);
+  }
   if (gps && !$("dry").checked) keep(gpsCmd);
 }, 40);
 
@@ -525,7 +600,7 @@ async function startNav() {
   if (!floor) return ntell("Press Learn floor first");
   if (!characteristic && !$("dry").checked) return ntell("Connect the robot first");
   const dest = parsePlace($("dest").value);
-  if (!dest) return ntell("Paste the two numbers (latitude, longitude). Short maps.app.goo.gl links cannot be read");
+  if (!dest) return ntell("Press Search place and pick a result, or paste latitude, longitude");
   $("routeInfo").textContent = "";
   startSensors();
 
@@ -562,7 +637,8 @@ async function startNav() {
   navigator.wakeLock?.request("screen").catch(() => {});
 }
 
-function endNav(text) { nav = null; navCmd = "STOP"; halt(); ntell(text); $("gs").textContent = ""; return "STOP"; }
+function endNav(text) { if (text.startsWith("Destination reached")) { $("bar").value = 100;
+  $("live").textContent = "Arrived. Covered " + metresText(nav.done ?? 0) + " | Left 0 m"; } nav = null; navCmd = "STOP"; halt(); ntell(text); $("gs").textContent = ""; return "STOP"; }
 
 // Start turning away from an obstacle
 function startAvoid(n, zones, err, dist) {
@@ -687,7 +763,11 @@ setInterval(() => {
   if (!characteristic && !$("dry").checked) return endNav("Robot disconnected");
   const now = performance.now();
   readRoad(now);
-  navCmd = navStep(lastRoad, +$("need").value, now);
+  if (backingUp(now)) { navCmd = "REVERSE"; nav.last = now; ntell("Stuck: reversing 1 m"); }
+  else {
+    navCmd = navStep(lastRoad, +$("need").value, now);
+    if (nav) watchStuck(navCmd, lastRoad[1] < +$("need").value, now);
+  }
   if (nav) $("gs").textContent = "Robot command: " + navCmd;
   if (nav && !$("dry").checked) keep(navCmd);
 }, 40);
@@ -750,6 +830,105 @@ $("navHome").onclick = () => {
   $("dest").value = home.lat.toFixed(6) + ", " + home.lon.toFixed(6);
   startNav();
 };
+
+// ---------- SEARCH, ROUTE PREVIEW AND LIVE POSITION ----------
+let arrow = null, circle = null, lastPoint = null, course = null, lastSearch = 0, previewId = 0;
+const metresText = m => m < 1000 ? m.toFixed(0) + " m" : (m / 1000).toFixed(2) + " km";
+
+async function preview(place) {
+  const id = ++previewId;
+  if (map) { destDot.setLatLng([place.lat, place.lon]).addTo(map); }
+  if (!fix) return ntell("Destination set. Waiting for your location");
+  let points = [place];
+  if ($("paths").checked) {
+    try { points = [...await footRoute(fix, place), place]; }
+    catch (e) { ntell("No footpath route: " + e.message); }
+  }
+  if (id !== previewId || nav) return;
+  if (map) {
+    const line = [[fix.lat, fix.lon], ...points.map(p => [p.lat, p.lon])];
+    routeLine.setLatLngs(line);
+    $("follow").checked = false;                  // show the whole route
+    map.fitBounds(line, { padding: [20, 20], maxZoom: 18 });
+  }
+  ntell("Destination is " + metresText(distance(fix, place)) + " away in a straight line. Press Go to destination");
+}
+
+function choose(place) {
+  if (nav) return ntell("Press STOP before choosing another place");
+  $("dest").value = place.lat.toFixed(6) + ", " + place.lon.toFixed(6);
+  $("results").textContent = "";
+  preview(place);
+}
+
+async function search() {
+  const text = $("dest").value.trim();
+  if (!text) return;
+  const typed = parsePlace(text);
+  if (typed) return choose(typed);
+  if (Date.now() - lastSearch < 1100) return;     // the free search allows 1 request a second
+  lastSearch = Date.now();
+  let url = "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&q=" + encodeURIComponent(text);
+  if (fix) url += "&viewbox=" + [fix.lon - 0.05, fix.lat + 0.05, fix.lon + 0.05, fix.lat - 0.05].join(",");
+  $("results").textContent = "Searching...";
+  try {
+    const list = await (await fetch(url, { signal: AbortSignal.timeout(10000) })).json();
+    $("results").textContent = list.length ? "" : "Not found. Try another name, or tap the map";
+    for (const r of list) {
+      const place = { lat: +r.lat, lon: +r.lon };
+      const button = document.createElement("button");
+      button.textContent = r.display_name.split(",").slice(0, 3).join(",") +
+        (fix ? " (" + metresText(distance(fix, place)) + ")" : "");
+      button.onclick = () => choose(place);
+      $("results").append(button);
+    }
+  } catch (e) { $("results").textContent = "Search failed: " + e.message; }
+}
+$("search").onclick = search;
+$("dest").onkeydown = e => { if (e.key === "Enter") search(); };
+if (map) {
+  map.on("click", e => { if (!nav) preview({ lat: e.latlng.lat, lon: e.latlng.lng }); });
+  map.on("dragstart", () => $("follow").checked = false);
+  $("navGo").addEventListener("click", () => $("follow").checked = true);
+}
+$("follow").onchange = () => { if (map && fix && $("follow").checked) map.setView([fix.lat, fix.lon], 18); };
+
+// Move the marker, shorten the route and show the distance left
+setInterval(() => {
+  if (!fix) return;
+  const here = [fix.lat, fix.lon];
+  // direction of travel, only once we have moved far enough to trust it
+  if (!lastPoint) lastPoint = fix;
+  else if (distance(lastPoint, fix) >= 4) { course = bearing(lastPoint, fix); lastPoint = fix; }
+
+  if (map) {
+    circle ??= L.circle(here, { radius: fix.acc, weight: 1, interactive: false }).addTo(map);
+    circle.setLatLng(here).setRadius(fix.acc);
+    if (course !== null) {
+      arrow ??= L.marker(here, { interactive: false, zIndexOffset: 1000, icon: L.divIcon({ className: "", iconSize: [26, 26],
+        html: '<div style="font-size:26px;line-height:26px;color:#06c;text-shadow:0 0 3px #fff">&#11014;</div>' }) }).addTo(map);
+      arrow.setLatLng(here);
+      const icon = arrow.getElement()?.firstChild;
+      if (icon) icon.style.transform = "rotate(" + course + "deg)";
+    }
+    if ($("follow").checked) map.panTo(here);
+  }
+
+  if (!nav) return;                              // keep the last figures on screen
+  const rest = nav.points.slice(nav.i);
+  let left = distance(fix, rest[0]);
+  for (let i = 1; i < rest.length; i++) left += distance(rest[i - 1], rest[i]);
+  if (map) routeLine.setLatLngs([here, ...rest.map(p => [p.lat, p.lon])]);
+  const mins = Math.ceil(left * (+$("perM").value || 5) / 60);
+  // distance covered: add a step only when it is bigger than the usual GPS jitter
+  nav.done ??= 0; nav.mark ??= fix;
+  const step = distance(nav.mark, fix);
+  if (fix.acc <= 20 && step >= 4) { nav.done += step; nav.mark = fix; }
+  const percent = Math.round(100 * nav.done / (nav.done + left || 1));
+  $("bar").value = percent;
+  $("live").textContent = "Covered " + metresText(nav.done) + " | Left " + metresText(left) +
+    " (" + percent + "%, about " + mins + " min)";
+}, 1000);
 
 // Ask for location as soon as the page opens
 startSensors();
