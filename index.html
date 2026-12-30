@@ -39,9 +39,7 @@
 </div>
 
 <label><input type="checkbox" id="dry"> Test mode (do not move)</label>
-<label><input type="checkbox" id="adapt" checked> Learn new floor while driving (needs ToF)</label>
-<div id="learnInfo">ToF: no data</div>
-<label><input type="checkbox" id="unstick" checked> Reverse 1 m when stuck (nothing checks behind)</label>
+<label><input type="checkbox" id="unstick" checked> Reverse 0.5 m when stuck (nothing checks behind)</label>
 <label>Stuck if picture changes less than: <input id="still" type="number" value="3" min="1" max="30" step="0.5" style="width:55px"></label>
 <label>Decide stuck after (seconds): <input id="wait" type="number" value="1" min="0.6" max="5" step="0.1" style="width:55px"></label>
 <label>Stop after this many stuck tries in a minute (0 = never stop): <input id="tries" type="number" value="0" min="0" max="50" style="width:55px"></label>
@@ -153,12 +151,7 @@ function learnFloor(p) {
   return { mean, dev };
 }
 
-// Floor = matches the first learned floor or any floor learned while driving
 function isFloor(p, i, f, tol) {
-  return matches(p, i, f, tol) || (f.extra?.some(e => matches(p, i, e, tol)) ?? false);
-}
-
-function matches(p, i, f, tol) {
   const r = p[i], g = p[i + 1], b = p[i + 2];
   const y = 0.299*r + 0.587*g + 0.114*b;
   const cb = -0.169*r - 0.331*g + 0.5*b;
@@ -187,62 +180,13 @@ function roadClear(p, f, tol) {
   return { zones, columns };
 }
 
-// ---------- KEEP LEARNING THE FLOOR ----------
-const CLEAR_MM = 1000;          // learn only if the ToF sees nothing within 1 m
-const MAX_EXTRA = 3;            // extra floors remembered (wet, shade, new surface)
-let tofMm = 0, tofAt = 0, clearSince = null, lastBlend = 0;
-
-function onRobotMessage(e) {
-  const text = new TextDecoder().decode(e.target.value);
-  if (text.startsWith("T:")) { tofMm = +text.slice(2); tofAt = performance.now(); }
-  if (text === "BLOCKED") blockedAt = performance.now();
-}
-
-// Returns true while the robot should stand still and study a new floor
-function adaptFloor(p, zones, need, tol, moving, now) {
-  const fresh = now - tofAt < 600;
-  floor.extra ??= [];
-  $("learnInfo").textContent = (fresh ? "ToF: " + (tofMm / 10).toFixed(0) + " cm" : "ToF: no data") +
-    " | floors known: " + (1 + floor.extra.length);
-  if (!$("adapt").checked || !moving || !fresh || tofMm < CLEAR_MM) { clearSince = null; return false; }
-  clearSince ??= now;
-
-  const sample = learnFloor(p);
-  const plain = sample.dev[0] < 45 && sample.dev[1] < 15 && sample.dev[2] < 15;
-  const known = floor.extra.find(e => sample.mean.every((v, k) => Math.abs(v - e.mean[k]) < e.dev[k] * tol));
-
-  // The whole view stopped looking like floor, but nothing solid is ahead (rain, new surface)
-  if (zones.every(z => z < need)) {
-    if (now - clearSince > 1500 && plain) {
-      floor.extra.push(sample);
-      if (floor.extra.length > MAX_EXTRA) floor.extra.shift();
-      clearSince = now;
-    }
-    return true;
-  }
-
-  // Slow changes (sun, shade): follow them a little at a time while the way is open
-  if (zones[1] >= need && plain && now - lastBlend > 1000 && now - clearSince > 1000) {
-    lastBlend = now;
-    const close = m => sample.mean.every((v, k) => Math.abs(v - m.mean[k]) < m.dev[k] * tol);
-    if (known) {
-      known.mean = known.mean.map((v, k) => 0.8 * v + 0.2 * sample.mean[k]);
-      known.dev = known.dev.map((v, k) => 0.8 * v + 0.2 * sample.dev[k]);
-    } else if (close(floor)) {            // drifting from the first floor: keep a copy
-      floor.extra.push(sample);
-      if (floor.extra.length > MAX_EXTRA) floor.extra.shift();
-    }
-  }
-  return false;
-}
-
-// ---------- STUCK? REVERSE 1 m, THEN CARRY ON ----------
+// ---------- STUCK? REVERSE 0.5 m, THEN CARRY ON ----------
 let zonesNow = [100, 100, 100], boxedSince = null, lastTurn = null, flips = 0;
 // getting unstuck: reverse, pause, turn 50, look, turn 20 more while blocked, then drive on
 const FIRST_TURN = 50, NEXT_TURN = 20;      // degrees
 const FIRST_PAUSE = 10, NEXT_PAUSE = 5;     // ms (a new camera picture is also needed)
 let esc = null, lastEscape = null, frameNo = 0;
-let motion = 99, snapshot = null, snapshotAt = 0, blockedAt = -1e9;
+let motion = 99, snapshot = null, snapshotAt = 0;
 let stillSince = null, noWaySince = null, forwardSince = null, backs = [];
 
 // How much the picture changed in the last 0.3 seconds (0 = not at all)
@@ -260,7 +204,7 @@ const backingUp = () => esc !== null;              // true until it is out
 
 function phase(name, now, ms) { Object.assign(esc, { phase: name, until: now + ms, frame: frameNo }); }
 const turnMs = deg => 1000 * (+$("turnSec").value || 2.5) * deg / 90;
-const obstacle = now => zonesNow[1] < +$("need").value || now - blockedAt < 500;   // camera or ToF
+const obstacle = now => zonesNow[1] < +$("need").value;   // camera
 
 // Called while stuck: gives the next drive command
 function escapeCmd(now) {
@@ -281,7 +225,7 @@ function escapeCmd(now) {
       return "FORWARD";
     } else if (esc.turned >= 360) {               // looked all round: back up again
       Object.assign(esc, { side: null, turned: 0 });
-      phase("back", now, 1000 * (+$("perM").value || 5));
+      phase("back", now, 500 * (+$("perM").value || 5));
       return "REVERSE";
     } else {
       esc.turned += NEXT_TURN;
@@ -297,14 +241,13 @@ function escapeCmd(now) {
 
 // Look at each drive command and start reversing when the robot is not getting anywhere
 function watchStuck(cmd, centreBlocked, now) {
-  if (backingUp(now)) return;
+  if (backingUp()) return;
   if (!$("unstick").checked) { stillSince = noWaySince = boxedSince = lastTurn = null; return; }
-  const tofBlocked = now - blockedAt < 500;         // ESP32 is turning away by itself
-  const turning = cmd === "LEFT" || cmd === "RIGHT" || (cmd === "FORWARD" && tofBlocked);
+  const turning = cmd === "LEFT" || cmd === "RIGHT";
 
   if (cmd !== "STOP" && motion < +$("still").value) stillSince ??= now; else stillSince = null;
 
-  if (cmd === "FORWARD" && !tofBlocked) {
+  if (cmd === "FORWARD") {
     forwardSince ??= now;
     if (now - forwardSince > 500) { noWaySince = null; lastTurn = null; flips = 0; }
   } else {
@@ -316,10 +259,10 @@ function watchStuck(cmd, centreBlocked, now) {
   // straight from the camera: left, centre and right are all blocked
   const need = +$("need").value;
   if (zonesNow.every(z => z < need)) boxedSince ??= now; else boxedSince = null;
-  const boxed = boxedSince !== null && now - boxedSince > (clearSince !== null ? 1600 : 30);  // 1.6 s only to learn a new floor
+  const boxed = boxedSince !== null && now - boxedSince > 30;
 
   // right, then left (or the reverse) with something ahead: it is only rocking in place
-  const ahead = centreBlocked || tofBlocked;
+  const ahead = centreBlocked;
   let rocking = false;
   if (cmd === "LEFT" || cmd === "RIGHT") {
     if (lastTurn !== null && lastTurn !== cmd) flips++;
@@ -344,7 +287,7 @@ function watchStuck(cmd, centreBlocked, now) {
   }
   backs.push(now);
   esc = { side: null, turned: 0 };
-  phase("back", now, 1000 * (+$("perM").value || 5));    // time needed for 1 m
+  phase("back", now, 500 * (+$("perM").value || 5));    // time needed for 0.5 m
   state = { turning: null, reverseUntil: 0 };
   // on a trip: go straight a short way past the spot before aiming at the goal again
   if (nav) Object.assign(nav, { mode: "settle", next: "pass", wait: 0, dir: 0, leg: null, side: null, blocked: 0 });
@@ -375,13 +318,10 @@ function frame() {
     const need = +$("need").value;
     const road = roadClear(pixels, floor, +$("tol").value);
     zonesNow = road.zones;
-    const moving = (running || nav || gps) && !held;
-    const studying = adaptFloor(pixels, road.zones, need, +$("tol").value, moving, t0);
     if (running && !held) {
-      if (backingUp(t0)) action = escapeCmd(t0);
+      if (backingUp()) action = escapeCmd(t0);
       else {
-        if (studying) { action = "STOP"; state = { turning: null, reverseUntil: 0 }; }
-        else action = decide(road.zones, need, state, t0);
+        action = decide(road.zones, need, state, t0);
         watchStuck(action, road.zones[1] < need, t0);
         if (!running) action = "STOP";              // gave up
       }
@@ -457,12 +397,6 @@ $("connect").onclick = async () => {
     openBot = device.name !== "AI_ROBOT";
     const service = await server.getPrimaryService(openBot ? OB_SERVICE : SERVICE);
     characteristic = await service.getCharacteristic(openBot ? OB_RX : CHAR);
-    if (!openBot) {
-      try {
-        characteristic.addEventListener("characteristicvaluechanged", onRobotMessage);
-        await characteristic.startNotifications();
-      } catch (e) { $("learnInfo").textContent = "ToF not received: " + e.message; }
-    }
     status("Robot connected: " + (openBot ? "OpenBot" : "AI_ROBOT")); ready();
   } catch (e) { status("Bluetooth: " + e.message); }
 };
@@ -618,7 +552,7 @@ setInterval(() => {
   if (!characteristic && !$("dry").checked) { gps = null; return tell("Robot disconnected"); }
   const centre = parseInt($("zc").textContent.slice(2));      // C % from the camera
   const now = performance.now();
-  if (backingUp(now)) { gpsCmd = escapeCmd(now); gps.last = now; gps.prev = gyro; tell("Stuck: finding another way"); }
+  if (backingUp()) { gpsCmd = escapeCmd(now); gps.last = now; gps.prev = gyro; tell("Stuck: finding another way"); }
   else {
     gpsCmd = gpsStep(centre, +$("need").value, now);
     if (gps) watchStuck(gpsCmd, centre < +$("need").value, now);
@@ -828,7 +762,7 @@ setInterval(() => {
   if (!characteristic && !$("dry").checked) return endNav("Robot disconnected");
   const now = performance.now();
   readRoad(now);
-  if (backingUp(now)) { navCmd = escapeCmd(now); nav.last = now; ntell("Stuck: backing away"); }
+  if (backingUp()) { navCmd = escapeCmd(now); nav.last = now; ntell("Stuck: backing away"); }
   else {
     navCmd = navStep(lastRoad, +$("need").value, now);
     if (nav) watchStuck(navCmd, lastRoad[1] < +$("need").value, now);
