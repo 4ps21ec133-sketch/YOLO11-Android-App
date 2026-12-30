@@ -186,16 +186,18 @@ let zonesNow = [100, 100, 100], boxedSince = null, lastTurn = null, flips = 0;
 const FIRST_TURN = 30, NEXT_TURN = 20;      // degrees
 const FIRST_PAUSE = 5, NEXT_PAUSE = 5;     // ms (a new camera picture is also needed)
 let esc = null, lastEscape = null, frameNo = 0;
-let motion = 99, snapshot = null, snapshotAt = 0;
+let motion = 99, shots = [];                 // recent pictures, one every 50 ms
 let stillSince = null, noWaySince = null, forwardSince = null, backs = [];
 
-// How much the picture changed in the last 0.3 seconds (0 = not at all)
+// Every 50 ms: how much the picture changed compared with 0.3 seconds ago (0 = not at all)
 function measureMotion(p, now) {
-  if (now - snapshotAt < 300) return;
+  if (shots.length && now - shots[shots.length - 1].t < 50) return;
   const grey = [];
   for (let i = 0; i < p.length; i += 16) grey.push((p[i] + p[i + 1] + p[i + 2]) / 3);
-  if (snapshot) motion = grey.reduce((s, v, k) => s + Math.abs(v - snapshot[k]), 0) / grey.length;
-  snapshot = grey; snapshotAt = now;
+  while (shots.length > 1 && now - shots[1].t >= 300) shots.shift();
+  if (shots.length && now - shots[0].t >= 300)
+    motion = grey.reduce((s, v, k) => s + Math.abs(v - shots[0].grey[k]), 0) / grey.length;
+  shots.push({ grey, t: now });
   $("stuckInfo").textContent = "Picture change: " + motion.toFixed(1);
 }
 
@@ -233,6 +235,15 @@ function escapeCmd(now) {
     }
   }
   if (esc.phase === "turn") {
+    // still check while turning away: picture not changing means it cannot turn
+    if ($("unstick").checked && motion < +$("still").value) esc.stillSince ??= now; else esc.stillSince = null;
+    if (esc.stillSince !== null && now - esc.stillSince > 1000 * Math.max(0.6, +$("wait").value || 1)) {
+      $("whyStuck").textContent = "Last stuck: picture not changing";
+      backs.push(now);
+      Object.assign(esc, { side: null, turned: 0, avoid: false, stillSince: null });
+      phase("back", now, 500 * (+$("perM").value || 5));
+      return "REVERSE";
+    }
     if (now < esc.until) return esc.side;
     phase("pause", now, NEXT_PAUSE);
   }
