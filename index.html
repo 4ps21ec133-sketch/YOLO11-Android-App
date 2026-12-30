@@ -182,9 +182,9 @@ function roadClear(p, f, tol) {
 
 // ---------- STUCK? REVERSE 0.5 m, THEN CARRY ON ----------
 let zonesNow = [100, 100, 100], boxedSince = null, lastTurn = null, flips = 0;
-// getting unstuck: reverse, pause, turn 50, look, turn 20 more while blocked, then drive on
-const FIRST_TURN = 50, NEXT_TURN = 20;      // degrees
-const FIRST_PAUSE = 10, NEXT_PAUSE = 5;     // ms (a new camera picture is also needed)
+// obstacle: turn 30, look, turn 20 more while blocked, then drive on (stuck: reverse first)
+const FIRST_TURN = 30, NEXT_TURN = 20;      // degrees
+const FIRST_PAUSE = 5, NEXT_PAUSE = 5;     // ms (a new camera picture is also needed)
 let esc = null, lastEscape = null, frameNo = 0;
 let motion = 99, snapshot = null, snapshotAt = 0;
 let stillSince = null, noWaySince = null, forwardSince = null, backs = [];
@@ -216,14 +216,14 @@ function escapeCmd(now) {
     // stand still until the camera has delivered two new pictures
     if (now < esc.until || frameNo < esc.frame + 2) return "STOP";
     if (!esc.side) {                              // first turn: pick the more open side and keep it
-      esc.side = backs.length > 1 && lastEscape ? lastEscape : zonesNow[0] >= zonesNow[2] ? "LEFT" : "RIGHT";
-      lastEscape = esc.side;
+      esc.side = !esc.avoid && backs.length > 1 && lastEscape ? lastEscape : zonesNow[0] >= zonesNow[2] ? "LEFT" : "RIGHT";
+      if (!esc.avoid) lastEscape = esc.side;
       esc.turned = FIRST_TURN;
       phase("turn", now, turnMs(FIRST_TURN));
     } else if (!obstacle(now)) {
       esc = null;                                 // clear: drive on until stuck again
       return "FORWARD";
-    } else if (esc.turned >= 360) {               // looked all round: back up again
+    } else if (esc.turned >= 360 && $("unstick").checked) {               // looked all round: back up again
       Object.assign(esc, { side: null, turned: 0 });
       phase("back", now, 500 * (+$("perM").value || 5));
       return "REVERSE";
@@ -237,6 +237,20 @@ function escapeCmd(now) {
     phase("pause", now, NEXT_PAUSE);
   }
   return "STOP";
+}
+
+// Obstacle only in the middle or one side: turn without reversing
+// (all three blocked is left to the stuck check below, which reverses first)
+function startTurn(now) {
+  const need = +$("need").value;
+  if (zonesNow[1] >= need || zonesNow.every(z => z < need)) return false;
+  stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; flips = 0;
+  esc = { side: null, turned: 0, avoid: true };
+  phase("pause", now, 0);
+  state = { turning: null, reverseUntil: 0 };
+  // on a trip: go straight a short way before aiming at the goal again
+  if (nav) Object.assign(nav, { mode: "settle", next: "pass", wait: 0, dir: 0, leg: null, side: null, blocked: 0 });
+  return true;
 }
 
 // Look at each drive command and start reversing when the robot is not getting anywhere
@@ -319,7 +333,7 @@ function frame() {
     const road = roadClear(pixels, floor, +$("tol").value);
     zonesNow = road.zones;
     if (running && !held) {
-      if (backingUp()) action = escapeCmd(t0);
+      if (backingUp() || startTurn(t0)) action = escapeCmd(t0);
       else {
         action = decide(road.zones, need, state, t0);
         watchStuck(action, road.zones[1] < need, t0);
@@ -552,7 +566,8 @@ setInterval(() => {
   if (!characteristic && !$("dry").checked) { gps = null; return tell("Robot disconnected"); }
   const centre = parseInt($("zc").textContent.slice(2));      // C % from the camera
   const now = performance.now();
-  if (backingUp()) { gpsCmd = escapeCmd(now); gps.last = now; gps.prev = gyro; tell("Stuck: finding another way"); }
+  const g = gps.parts[gps.i];
+  if (backingUp() || (!gps.turning && g.cmd === "FORWARD" && startTurn(now))) { gpsCmd = escapeCmd(now); gps.last = now; gps.prev = gyro; tell("Obstacle: finding another way"); }
   else {
     gpsCmd = gpsStep(centre, +$("need").value, now);
     if (gps) watchStuck(gpsCmd, centre < +$("need").value, now);
@@ -762,7 +777,8 @@ setInterval(() => {
   if (!characteristic && !$("dry").checked) return endNav("Robot disconnected");
   const now = performance.now();
   readRoad(now);
-  if (backingUp()) { navCmd = escapeCmd(now); nav.last = now; ntell("Stuck: backing away"); }
+  const onWay = (nav.mode === "drive" || nav.mode === "pass") && fix && fix.acc <= 25 && now - fix.t < 4000;
+  if (backingUp() || (onWay && startTurn(now))) { navCmd = escapeCmd(now); nav.last = now; ntell("Obstacle: finding another way"); }
   else {
     navCmd = navStep(lastRoad, +$("need").value, now);
     if (nav) watchStuck(navCmd, lastRoad[1] < +$("need").value, now);
