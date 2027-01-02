@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AI Robot</title>
+<link rel="manifest" href="manifest.json">
+<script>navigator.serviceWorker?.register("sw.js")</script>
 <style>
   body { font-family:sans-serif; background:#111; color:#eee; margin:0; padding:12px; text-align:center; touch-action:manipulation; }
   canvas { width:100%; max-width:420px; border-radius:8px; }
@@ -39,9 +41,9 @@
 </div>
 
 <label><input type="checkbox" id="dry"> Test mode (do not move)</label>
-<label><input type="checkbox" id="unstick" checked> Reverse 0.5 m when stuck (nothing checks behind)</label>
+<label><input type="checkbox" id="unstick" checked> Reverse 0.4 m when stuck (nothing checks behind)</label>
 <label>Stuck if picture changes less than: <input id="still" type="number" value="3" min="1" max="30" step="0.5" style="width:55px"></label>
-<label>Decide stuck after (seconds): <input id="wait" type="number" value="1" min="0.6" max="5" step="0.1" style="width:55px"></label>
+<label>Decide stuck after (seconds): <input id="wait" type="number" value="3" min="0.6" max="5" step="0.1" style="width:55px"></label>
 <label>Stop after this many stuck tries in a minute (0 = never stop): <input id="tries" type="number" value="0" min="0" max="50" style="width:55px"></label>
 <div id="stuckInfo">Picture change: -</div>
 <div id="whyStuck" style="color:#ffd54f"></div>
@@ -180,12 +182,17 @@ function roadClear(p, f, tol) {
   return { zones, columns };
 }
 
-// ---------- STUCK? REVERSE 0.5 m, THEN CARRY ON ----------
-let zonesNow = [100, 100, 100], boxedSince = null, lastTurn = null, flips = 0;
-// obstacle: turn 30, look, turn 20 more while blocked, then drive on (stuck: reverse first)
-const FIRST_TURN = 30, NEXT_TURN = 20;      // degrees
+// ---------- STUCK OR SWINGING? GET OUT, THEN CARRY ON ----------
+let zonesNow = [100, 100, 100], boxedSince = null, lastTurn = null, firstTurn = null, flips = 0;
+// only the front blocked: turn 30, look, turn 20 more while blocked, then drive on
+const FIRST_TURN = 20, NEXT_TURN = 20;      // degrees
 const FIRST_PAUSE = 5, NEXT_PAUSE = 5;     // ms (a new camera picture is also needed)
-let esc = null, lastEscape = null, frameNo = 0;
+// stuck or swinging
+const CHECK_ANGLE = 20, MAX_STEPS = 4;      // 20 degrees at a time, up to 80 each side
+const BACK_METRES = 0.4;
+const SWING_CHANGES = 5;                    // R L R L R L = 3 swings (more than 2)
+const POS = { LEFT: -1, RIGHT: 1 };
+let esc = null, frameNo = 0;
 let motion = 99, shots = [];                 // recent pictures, one every 50 ms
 let stillSince = null, noWaySince = null, forwardSince = null, backs = [];
 
@@ -201,61 +208,128 @@ function measureMotion(p, now) {
   $("stuckInfo").textContent = "Picture change: " + motion.toFixed(1);
 }
 
-function resetStuck() { esc = lastEscape = null; stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; flips = 0; backs = []; }
+function resetStuck() { esc = null; stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; flips = 0; backs = []; }
 const backingUp = () => esc !== null;              // true until it is out
 
 function phase(name, now, ms) { Object.assign(esc, { phase: name, until: now + ms, frame: frameNo }); }
 const turnMs = deg => 1000 * (+$("turnSec").value || 2.5) * deg / 90;
-const obstacle = now => zonesNow[1] < +$("need").value;   // camera
+const backMs = () => 1000 * BACK_METRES * (+$("perM").value || 5);
+const allBlocked = () => zonesNow.every(z => z < +$("need").value);
+// turn away if the middle is blocked, or only one side is blocked
+const obstacle = now => { const [l, c, r] = zonesNow.map(z => z < +$("need").value); return c || l !== r; };
 
-// Called while stuck: gives the next drive command
+// Count changes of turning side. True when it is swinging
+function noteTurn(side) {
+  if (lastTurn === null) firstTurn = side;
+  else if (lastTurn !== side) flips++;
+  lastTurn = side;
+  return flips >= SWING_CHANGES;
+}
+
+// Counts each try. False when the limit on the page is reached
+function countTry(now) {
+  backs = backs.filter(t => now - t < 60000);
+  const limit = +$("tries").value || 0;
+  if (limit && backs.length >= limit) {
+    queueMicrotask(() => {                        // stop after the current step has finished
+      resetStuck(); cancelGps(); cancelNav(); halt();
+      status("Stopped: still stuck after " + limit + " tries. Please move the robot");
+    });
+    return false;
+  }
+  backs.push(now);
+  return true;
+}
+
+// swingSide = null means stuck
+function startEscape(now, swingSide) {
+  stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; flips = 0;
+  state = { turning: null, reverseUntil: 0 };
+  // on a trip: go straight a short way past the spot before aiming at the goal again
+  if (nav) Object.assign(nav, { mode: "settle", next: "pass", wait: 0, dir: 0, leg: null, side: null, blocked: 0 });
+  if (!countTry(now)) return false;
+  const other = swingSide === "LEFT" ? "RIGHT" : "LEFT";
+  if (swingSide) {                                // first look to the opposite side
+    esc = { order: [other], later: [swingSide, other], i: 0, at: 0, next: "try" };
+    phase("pause", now, FIRST_PAUSE);
+  } else {                                        // stuck: reverse first, then left, then right
+    esc = { order: ["LEFT", "RIGHT"], later: ["LEFT", "RIGHT"], i: 0, at: 0 };
+    phase("back", now, backMs());
+  }
+  return true;
+}
+
+// Turn to a position: steps of 20 degrees: minus = left, 0 = original direction, plus = right
+function turnTo(target, now, next) {
+  const change = target - esc.at;
+  Object.assign(esc, { dir: change > 0 ? "RIGHT" : "LEFT", at: target, next });
+  phase("turn", now, turnMs(CHECK_ANGLE * Math.abs(change)));
+  return esc.dir;
+}
+
+// Called while getting out: gives the next drive command
 function escapeCmd(now) {
   if (esc.phase === "back") {
     if (now < esc.until) return "REVERSE";
+    esc.next = "try";
     phase("pause", now, FIRST_PAUSE);
   }
-  if (esc.phase === "pause") {
-    // stand still until the camera has delivered two new pictures
-    if (now < esc.until || frameNo < esc.frame + 2) return "STOP";
-    if (!esc.side) {                              // first turn: pick the more open side and keep it
-      esc.side = !esc.avoid && backs.length > 1 && lastEscape ? lastEscape : zonesNow[0] >= zonesNow[2] ? "LEFT" : "RIGHT";
-      if (!esc.avoid) lastEscape = esc.side;
-      esc.turned = FIRST_TURN;
-      phase("turn", now, turnMs(FIRST_TURN));
-    } else if (!obstacle(now)) {
-      esc = null;                                 // clear: drive on until stuck again
-      return "FORWARD";
-    } else if (esc.turned >= 360 && $("unstick").checked) {               // looked all round: back up again
-      Object.assign(esc, { side: null, turned: 0 });
-      phase("back", now, 500 * (+$("perM").value || 5));
-      return "REVERSE";
-    } else {
-      esc.turned += NEXT_TURN;
-      phase("turn", now, turnMs(NEXT_TURN));
-    }
-  }
   if (esc.phase === "turn") {
-    // still check while turning away: picture not changing means it cannot turn
+    // picture not changing while turning means it cannot turn
     if ($("unstick").checked && motion < +$("still").value) esc.stillSince ??= now; else esc.stillSince = null;
-    if (esc.stillSince !== null && now - esc.stillSince > 1000 * Math.max(0.6, +$("wait").value || 1)) {
+    if (esc.stillSince != null && now - esc.stillSince > 1000 * Math.max(0.6, +$("wait").value || 1)) {
       $("whyStuck").textContent = "Last stuck: picture not changing";
-      backs.push(now);
-      Object.assign(esc, { side: null, turned: 0, avoid: false, stillSince: null });
-      phase("back", now, 500 * (+$("perM").value || 5));
+      if (!countTry(now)) return "STOP";
+      Object.assign(esc, { avoid: false, order: esc.later ?? ["LEFT", "RIGHT"], later: esc.later ?? ["LEFT", "RIGHT"], i: 0, at: 0, stillSince: null });
+      phase("back", now, backMs());
       return "REVERSE";
     }
-    if (now < esc.until) return esc.side;
+    if (now < esc.until) return esc.dir;
     phase("pause", now, NEXT_PAUSE);
   }
-  return "STOP";
+
+  // pause: stand still until the camera has delivered two new pictures
+  if (now < esc.until || frameNo < esc.frame + 2) return "STOP";
+
+  if (esc.avoid) {                                // obstacle, not all three blocked
+    if (esc.side && !obstacle(now)) { esc = null; return "FORWARD"; }
+    if ($("unstick").checked && (allBlocked() || esc.turned >= 360)) { startEscape(now, null); return "STOP"; }
+    if (!esc.side) {
+      const need = +$("need").value, [l, , r] = zonesNow;
+      const side = l < need && r >= need ? "RIGHT" : r < need && l >= need ? "LEFT" : l >= r ? "LEFT" : "RIGHT";
+      if ($("unstick").checked && noteTurn(side)) {
+        $("whyStuck").textContent = "Last stuck: swinging right and left";
+        startEscape(now, firstTurn);
+        return "STOP";
+      }
+      esc.side = side;
+    }
+    esc.turned += NEXT_TURN;
+    esc.dir = esc.side;
+    phase("turn", now, turnMs(NEXT_TURN));
+    return esc.side;
+  }
+
+  const step = () => turnTo(esc.at + POS[esc.order[esc.i]], now, "check");
+  if (esc.next === "try") return step();
+  if (esc.next === "check") {
+    if (zonesNow[1] >= +$("need").value) { esc = null; return "FORWARD"; }   // free: drive on
+    if (Math.abs(esc.at) < MAX_STEPS) return step();
+    return turnTo(0, now, ++esc.i < esc.order.length ? "try" : "back");   // face the first direction again
+  }
+  if (!countTry(now)) return "STOP";              // next === "back": reverse again
+  Object.assign(esc, { order: esc.later, i: 0 });
+  phase("back", now, backMs());
+  return "REVERSE";
 }
 
-// Obstacle only in the middle or one side: turn without reversing
+// Only the front is blocked: turn without reversing
 // (all three blocked is left to the stuck check below, which reverses first)
 function startTurn(now) {
+  return false;   // normal obstacles: decide() handles them
   const need = +$("need").value;
-  if (zonesNow[1] >= need || zonesNow.every(z => z < need)) return false;
-  stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; flips = 0;
+  if (!obstacle(now) || allBlocked()) return false;
+  stillSince = noWaySince = forwardSince = boxedSince = null;
   esc = { side: null, turned: 0, avoid: true };
   phase("pause", now, 0);
   state = { turning: null, reverseUntil: 0 };
@@ -264,10 +338,10 @@ function startTurn(now) {
   return true;
 }
 
-// Look at each drive command and start reversing when the robot is not getting anywhere
+// Look at each drive command and start getting out when the robot is not getting anywhere
 function watchStuck(cmd, centreBlocked, now) {
   if (backingUp()) return;
-  if (!$("unstick").checked) { stillSince = noWaySince = boxedSince = lastTurn = null; return; }
+  if (!$("unstick").checked) { stillSince = noWaySince = boxedSince = lastTurn = null; flips = 0; return; }
   const turning = cmd === "LEFT" || cmd === "RIGHT";
 
   if (cmd !== "STOP" && motion < +$("still").value) stillSince ??= now; else stillSince = null;
@@ -286,36 +360,18 @@ function watchStuck(cmd, centreBlocked, now) {
   if (zonesNow.every(z => z < need)) boxedSince ??= now; else boxedSince = null;
   const boxed = boxedSince !== null && now - boxedSince > 30;
 
-  // right, then left (or the reverse) with something ahead: it is only rocking in place
-  const ahead = centreBlocked;
-  let rocking = false;
-  if (cmd === "LEFT" || cmd === "RIGHT") {
-    if (lastTurn !== null && lastTurn !== cmd) flips++;
-    rocking = flips >= 2 || (ahead && flips >= 1);
-    lastTurn = cmd;
-  }
+  const swinging = turning && noteTurn(cmd);
 
   const wait = 1000 * Math.max(0.6, +$("wait").value || 1);
   const still = stillSince !== null && now - stillSince > wait;
   const planned = gps?.turning || nav?.mode === "aim";   // a route turn: give it time
-  const noWay = noWaySince !== null && now - noWaySince > (ahead && !planned ? 1.2 * wait : 4 * wait);
-  if (!still && !noWay && !boxed && !rocking) return;
+  const noWay = noWaySince !== null && now - noWaySince > (centreBlocked && !planned ? 1.2 * wait : 4 * wait);
+  if (!still && !noWay && !boxed && !swinging) return;
 
-  $("whyStuck").textContent = "Last stuck: " + (boxed ? "all sides blocked" : rocking ? "rocking right and left" :
+  const swingSide = !boxed && !still && swinging ? firstTurn : null;
+  $("whyStuck").textContent = "Last stuck: " + (boxed ? "all sides blocked" : swingSide ? "swinging right and left" :
     still ? "picture not changing" : "turning too long");
-  stillSince = noWaySince = forwardSince = boxedSince = lastTurn = null; flips = 0;
-  backs = backs.filter(t => now - t < 60000);
-  const limit = +$("tries").value || 0;
-  if (limit && backs.length >= limit) {
-    resetStuck(); cancelGps(); cancelNav(); halt();
-    return status("Stopped: still stuck after " + limit + " tries. Please move the robot");
-  }
-  backs.push(now);
-  esc = { side: null, turned: 0 };
-  phase("back", now, 500 * (+$("perM").value || 5));    // time needed for 0.5 m
-  state = { turning: null, reverseUntil: 0 };
-  // on a trip: go straight a short way past the spot before aiming at the goal again
-  if (nav) Object.assign(nav, { mode: "settle", next: "pass", wait: 0, dir: 0, leg: null, side: null, blocked: 0 });
+  startEscape(now, swingSide);
 }
 
 // ---------- DECISION ----------
@@ -411,20 +467,75 @@ send = cmd => {
   if (characteristic) lastCmd = cmd;
 };
 
+// ---------- CONNECT, AND RECONNECT BY ITSELF ----------
+let robot = null, reconnecting = false;
+
+function onRobotLost() {
+  characteristic = null; halt(); ready(); status("Robot disconnected. Reconnecting...");
+  reconnect();                                   // it stays stopped until you press Start
+}
+
+async function openLink(device) {
+  const server = await device.gatt.connect();
+  openBot = device.name !== "AI_ROBOT";
+  const service = await server.getPrimaryService(openBot ? OB_SERVICE : SERVICE);
+  characteristic = await service.getCharacteristic(openBot ? OB_RX : CHAR);
+  if (!openBot) {
+    characteristic.addEventListener("characteristicvaluechanged", onRemoteSwitch);
+    await characteristic.startNotifications();
+  }
+  status("Robot connected: " + (openBot ? "OpenBot" : "AI_ROBOT")); ready();
+  navigator.wakeLock?.request("screen").catch(() => {});     // keep the screen on
+}
+
+// CH5 on the remote presses the buttons for you
+function onRemoteSwitch(e) {
+  const text = new TextDecoder().decode(e.target.value);
+  if (text === "SW:OFF") $("stop").click();
+  if (text === "SW:AUTO") {
+    if (!pixels) return status("Remote: no camera picture yet");
+    $("learn").click(); $("start").click();
+  }
+}
+
+// Keeps trying until the chosen robot is switched on and in range
+async function reconnect() {
+  if (reconnecting || !robot) return;
+  reconnecting = true;
+  robot.addEventListener("gattserverdisconnected", onRobotLost);
+  while (!characteristic) {
+    let timer;
+    try {
+      await Promise.race([openLink(robot),
+        new Promise((_, no) => timer = setTimeout(() => no(new Error("timeout")), 10000))]);
+    } catch (e) {
+      if (!characteristic) {
+        robot.gatt.disconnect();
+        status("Waiting for robot... (" + e.message + ")");
+        await new Promise(done => setTimeout(done, 2000));
+      }
+    }
+    clearTimeout(timer);
+  }
+  reconnecting = false;
+}
+
 $("connect").onclick = async () => {
   try {
-    const device = await navigator.bluetooth.requestDevice({
+    robot = await navigator.bluetooth.requestDevice({
       filters: [{ name: "AI_ROBOT" }, { services: [OB_SERVICE] }], optionalServices: [SERVICE, OB_SERVICE] });
-    device.addEventListener("gattserverdisconnected", () => {
-      characteristic = null; halt(); ready(); status("Robot disconnected");
-    });
-    const server = await device.gatt.connect();
-    openBot = device.name !== "AI_ROBOT";
-    const service = await server.getPrimaryService(openBot ? OB_SERVICE : SERVICE);
-    characteristic = await service.getCharacteristic(openBot ? OB_RX : CHAR);
-    status("Robot connected: " + (openBot ? "OpenBot" : "AI_ROBOT")); ready();
+    status("Connecting...");
+    reconnect();
   } catch (e) { status("Bluetooth: " + e.message); }
 };
+
+// Page just opened: use the robot chosen before (needs the Chrome settings for this)
+navigator.bluetooth?.getDevices?.().then(list => {
+  robot ??= list.find(d => d.name === "AI_ROBOT") ?? null;
+  if (!robot) return;
+  robot.watchAdvertisements?.().catch(() => {});
+  reconnect();
+}).catch(() => {});
 
 // Take the L, C, R values the camera shows on screen
 function readRoad(now) {
@@ -468,12 +579,14 @@ setInterval(() => {
   if (nav || gps) $("dbg").textContent = "GPS command: " + cmd;
 }, 20);
 
+let watchId = null;
 function startSensors() {
   if (sensorsOn) return;
   sensorsOn = true;
-  navigator.geolocation.watchPosition(
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = navigator.geolocation.watchPosition(
     p => { fix = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, t: performance.now() }; showGps(); if (!nav) showStart(); },
-    e => $("gi").textContent = $("startAt").textContent = e.code === 1
+    e => $("gi").textContent = $("startAt").textContent = !(sensorsOn = false) && e.code === 1
       ? "Location blocked. Tap the icon left of the web address, allow Location, then reload"
       : "GPS problem: " + e.message + ". Turn on phone Location and go outside",
     { enableHighAccuracy: true, maximumAge: 0 });
@@ -568,7 +681,7 @@ function gpsStep(centre, need, now) {
   }
   return part.cmd;
 }
-$("gpsOn").onclick = startSensors;
+$("gpsOn").onclick = () => { sensorsOn = false; startSensors(); };   // press again to retry GPS
 $("gpsRun").onclick = startGps;
 
 // Runs the route on its own timer, so frame() above is not touched
@@ -877,7 +990,10 @@ async function preview(place) {
     $("follow").checked = false;                  // show the whole route
     map.fitBounds(line, { padding: [20, 20], maxZoom: 18 });
   }
-  ntell("Destination is " + metresText(distance(fix, place)) + " away in a straight line. Press Go to destination");
+  let length = distance(fix, points[0]);
+  for (let i = 1; i < points.length; i++) length += distance(points[i - 1], points[i]);
+  ntell((points.length > 1 ? "Route: " : "Straight line (no footpath route): ") + metresText(length) +
+    ", about " + Math.ceil(length * (+$("perM").value || 5) / 60) + " min. Press Go to destination");
 }
 
 function choose(place) {
